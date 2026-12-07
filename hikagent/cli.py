@@ -12,7 +12,7 @@ from .agent import HikvisionAgent, list_ollama_models
 from .capture import run_capture
 from .config import BASE_DIR, is_nvr_configured, load_config, resolve_snapshots_dir, save_config
 from .demo import ensure_demo_archive
-from .hikvision import HikvisionClient, open_nvr_ie
+from .hikvision import HikvisionClient, open_nvr_ie, probe_nvr_ports
 from .scheduler import get_tasks_status, install_tasks, remove_tasks
 from .server import create_server
 
@@ -59,8 +59,32 @@ def _run_setup(cfg: dict[str, Any]) -> int:
     host = input(f"IP или хост регистратора [{nvr.get('host') or '192.168.1.64'}]: ").strip()
     nvr["host"] = host or nvr.get("host") or "192.168.1.64"
 
+    print(f"Проверяю открытые порты на {nvr['host']}...")
+    open_map = probe_nvr_ports(nvr["host"])
+    open_list = [p for p, ok in open_map.items() if ok]
+    if open_list:
+        print(f"Найдены открытые порты: {', '.join(str(p) for p in open_list)}")
+        if open_map.get(80):
+            nvr["use_https"] = False
+            nvr["port"] = 80
+        elif open_map.get(443):
+            nvr["use_https"] = True
+            nvr["port"] = 443
+        elif open_map.get(8080):
+            nvr["use_https"] = False
+            nvr["port"] = 8080
+        elif open_map.get(8443):
+            nvr["use_https"] = True
+            nvr["port"] = 8443
+        if open_map.get(554):
+            nvr["rtsp_port"] = 554
+        if not any(open_map.get(p) for p in (80, 443, 8080, 8443)) and open_map.get(8000):
+            print("Внимание: открыт порт 8000 (SDK), но HTTP/HTTPS (80/443) не отвечает — проверьте веб-порт в настройках NVR.")
+    else:
+        print("Предупреждение: ни один стандартный порт (80/443/554/8000) не ответил — проверьте IP или сеть.")
+
     https_default = "y" if nvr.get("use_https") else "n"
-    https_s = input(f"Использовать HTTPS? (для большинства Hikvision — n) (y/n) [{https_default}]: ").strip().lower()
+    https_s = input(f"Использовать HTTPS? (y/n) [{https_default}]: ").strip().lower()
     if https_s in ("y", "yes", "д", "да"):
         nvr["use_https"] = True
     elif https_s in ("n", "no", "н", "нет"):
@@ -107,9 +131,24 @@ def _run_setup(cfg: dict[str, Any]) -> int:
     print(f"Конфигурация сохранена -> {saved}")
 
     print("Проверка подключения к NVR...")
-    dev = HikvisionClient(cfg).get_device_info(timeout=6)
+    hv = HikvisionClient(cfg)
+    dev = hv.get_device_info(timeout=6)
+    if (not dev.get("ok")) and ("401" in str(dev.get("error") or "")) and nvr["username"] != nvr["username"].lower():
+        alt_user = nvr["username"].lower()
+        print(f"401 для '{nvr['username']}', пробую логин строчными '{alt_user}'...")
+        nvr["username"] = alt_user
+        hv = HikvisionClient(cfg)
+        dev2 = hv.get_device_info(timeout=6)
+        if dev2.get("ok"):
+            dev = dev2
+            save_config(cfg)
+            print(f"Логин автоматически исправлен на '{alt_user}' и сохранён.")
+
     if dev.get("ok"):
         print(f"OK: {dev.get('device_name')} ({dev.get('model')}, FW {dev.get('firmware')})")
+        ch_res = hv.list_channels(timeout=6)
+        if ch_res.get("channels"):
+            print(f"Найдено каналов/камер: {len(ch_res['channels'])}")
     else:
         print(f"Предупреждение: {dev.get('error')}")
         if nvr.get("use_https") and nvr.get("port") == 80:
@@ -119,6 +158,28 @@ def _run_setup(cfg: dict[str, Any]) -> int:
     if inst in ("", "y", "yes", "д", "да"):
         res = install_tasks(cfg["schedule"]["morning"], cfg["schedule"]["evening"])
         print("Задачи Планировщика:", "установлены" if res.get("ok") else res)
+
+    if dev.get("ok"):
+        cap_now = input("Сделать первый живой снимок всех камер прямо сейчас? (y/n) [y]: ").strip().lower()
+        if cap_now in ("", "y", "yes", "д", "да"):
+            rep = run_capture(cfg, slot=None, notify=True)
+            summ = rep.get("summary", {})
+            print(
+                f"Снимок готов ({rep.get('date')}/{rep.get('slot')}): "
+                f"OK={summ.get('ok', 0)} WARN={summ.get('warning', 0)} OFF={summ.get('offline', 0)}"
+            )
+
+        open_ui = input("Открыть дэшборд со всеми камерами прямо сейчас? (y/n) [y]: ").strip().lower()
+        if open_ui in ("", "y", "yes", "д", "да"):
+            port = int(cfg.get("ui", {}).get("port") or 8787)
+            srv = create_server(host="127.0.0.1", port=port)
+            url = f"http://127.0.0.1:{port}"
+            print(f"Hikvision Monitor запущен -> {url} (Ctrl+C для выхода)")
+            webbrowser.open(url)
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                srv.shutdown()
     return 0
 
 

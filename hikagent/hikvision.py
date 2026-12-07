@@ -78,6 +78,21 @@ def open_nvr_ie(cfg: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def probe_nvr_ports(host: str, ports: tuple[int, ...] = (80, 443, 8080, 8443, 554, 8000), timeout: float = 1.2) -> dict[int, bool]:
+    """Quickly check which Hikvision ports are reachable on host."""
+    res: dict[int, bool] = {}
+    for port in ports:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            res[port] = s.connect_ex((host, port)) == 0
+        except Exception:
+            res[port] = False
+        finally:
+            s.close()
+    return res
+
+
 class HikvisionClient:
     """Zero-dependency client for Hikvision NVR/IPC ISAPI (Digest/Basic Auth) + RTSP fallback."""
 
@@ -123,7 +138,11 @@ class HikvisionClient:
             with self._opener.open(req, timeout=timeout) as resp:
                 return int(resp.status), resp.read()
         except urllib.error.HTTPError as exc:
-            return int(exc.code), exc.read() if exc.fp else b""
+            code = int(exc.code)
+            body = exc.read() if exc.fp else b""
+            if code == 401:
+                self._opener = self._build_opener()
+            return code, body
 
     def stream_id_for_channel(self, channel: int) -> int:
         sub_offset = 2 if self.snapshot_stream == "sub" else 1
@@ -340,14 +359,23 @@ class HikvisionClient:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         isapi_err = None
 
-        try:
-            status, content = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
-            if status == 200 and content.startswith(b"\xff\xd8"):
-                out_path.write_bytes(content)
-                return {"ok": True, "method": "isapi", "bytes": len(content), "error": None}
-            isapi_err = f"ISAPI HTTP {status}"
-        except Exception as exc:
-            isapi_err = redact_secrets(str(exc), self.password)
+        candidate_sids: list[int] = []
+        for s in (sid, channel * 100 + 1, channel * 100 + 2, channel):
+            if s > 0 and s not in candidate_sids:
+                candidate_sids.append(s)
+
+        for try_sid in candidate_sids:
+            try:
+                status, content = self._get(f"/ISAPI/Streaming/channels/{try_sid}/picture", timeout=timeout)
+                if status == 200 and content.startswith(b"\xff\xd8"):
+                    out_path.write_bytes(content)
+                    return {"ok": True, "method": "isapi", "bytes": len(content), "error": None}
+                isapi_err = f"ISAPI HTTP {status} (ch {try_sid})"
+                if status == 401:
+                    break
+            except Exception as exc:
+                isapi_err = redact_secrets(str(exc), self.password)
+                break
 
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:

@@ -162,6 +162,14 @@ $staleVenv = Join-Path $InstallDir ".venv"
 if (($activePython -notlike "$staleVenv*") -and (Test-Path -LiteralPath $staleVenv)) {
   try { Remove-Item -LiteralPath $staleVenv -Recurse -Force } catch {}
 }
+$staleDeps = Join-Path $InstallDir "deps"
+if (Test-Path -LiteralPath $staleDeps) {
+  try {
+    if ((Get-ChildItem -LiteralPath $staleDeps -Force | Measure-Object).Count -eq 0) {
+      Remove-Item -LiteralPath $staleDeps -Recurse -Force
+    }
+  } catch {}
+}
 
 # Verify HikAgent runs cleanly with $activePython + run.py
 $prevEap = $ErrorActionPreference
@@ -193,17 +201,28 @@ if ($userPath -notlike "*$InstallDir*") {
   Write-Host "Added to User PATH -> $InstallDir" -ForegroundColor Green
 }
 
-# 6. Create Desktop shortcut pointing DIRECTLY to $activePython (works even if AppLocker blocks .cmd under C:\Users)
+# 6. Create Desktop shortcuts pointing DIRECTLY to $activePython (works even if AppLocker blocks .cmd under C:\Users)
 if (-not $NoShortcut) {
-  $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Hikvision Monitor.lnk"
+  $desktopDir = [Environment]::GetFolderPath("Desktop")
   $sh = New-Object -ComObject WScript.Shell
-  $sc = $sh.CreateShortcut($desktopLnk)
+
+  $uiLnk = Join-Path $desktopDir "Hikvision Monitor.lnk"
+  $sc = $sh.CreateShortcut($uiLnk)
   $sc.TargetPath = $activePython
   $sc.Arguments = "`"$runnerPy`" ui"
   $sc.WorkingDirectory = $InstallDir
-  $sc.Description = "Hikvision Monitor - Dashboard & AI Agent"
+  $sc.Description = "Hikvision Monitor - Camera Dashboard & AI Assistant"
   $sc.Save()
-  Write-Host "Desktop shortcut -> $desktopLnk" -ForegroundColor Green
+  Write-Host "Desktop shortcut -> $uiLnk" -ForegroundColor Green
+
+  $cliLnk = Join-Path $desktopDir "Hikvision CLI Chat.lnk"
+  $sc2 = $sh.CreateShortcut($cliLnk)
+  $sc2.TargetPath = $activePython
+  $sc2.Arguments = "`"$runnerPy`" cli"
+  $sc2.WorkingDirectory = $InstallDir
+  $sc2.Description = "Hikvision CLI Chat - Local AI Engineer"
+  $sc2.Save()
+  Write-Host "Desktop shortcut -> $cliLnk" -ForegroundColor Green
 }
 
 # 7. Environment summary (Ollama & ffmpeg)
