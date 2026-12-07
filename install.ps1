@@ -1,4 +1,4 @@
-﻿# One-Line / One-Script Installer for HikAgent (works on ANY Windows 10/11 PC)
+# One-Line / One-Script Installer for HikAgent (works on ANY Windows 10/11 PC)
 # One-line remote install (no Git or Python required beforehand):
 #   irm https://raw.githubusercontent.com/tagiriskaliev18-hash/HikAgent/main/install.ps1 | iex
 # Local install inside cloned/copied folder:
