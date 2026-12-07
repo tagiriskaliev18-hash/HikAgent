@@ -1,22 +1,19 @@
-"""Hikvision ISAPI, RTSP (ffmpeg fallback), network diagnostics & IE-mode Web UI launcher."""
+"""Hikvision ISAPI (stdlib HTTP Digest/Basic Auth, zero dependencies), RTSP fallback & IE launcher."""
 
 from __future__ import annotations
 
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
-
-import requests
-from requests.auth import HTTPDigestAuth
-import urllib3
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def _strip_ns(tag: str) -> str:
@@ -82,7 +79,7 @@ def open_nvr_ie(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 class HikvisionClient:
-    """Client for Hikvision NVR/IPC ISAPI + RTSP fallback."""
+    """Zero-dependency client for Hikvision NVR/IPC ISAPI (Digest/Basic Auth) + RTSP fallback."""
 
     def __init__(self, cfg: dict[str, Any]):
         self.cfg = cfg
@@ -99,12 +96,34 @@ class HikvisionClient:
 
         scheme = "https" if self.use_https else "http"
         self.base_url = f"{scheme}://{self.host}:{self.port}"
-        self.session = requests.Session()
-        self.session.auth = HTTPDigestAuth(self.username, self.password)
-        self.session.verify = not self.use_https
+        self._opener = self._build_opener()
 
-    def _get(self, path: str, timeout: int = 8) -> requests.Response:
-        return self.session.get(f"{self.base_url}{path}", timeout=timeout)
+    def _build_opener(self) -> urllib.request.OpenerDirector:
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        if self.host:
+            mgr.add_password(None, self.base_url, self.username, self.password)
+            mgr.add_password(None, f"{self.host}:{self.port}", self.username, self.password)
+            mgr.add_password(None, self.host, self.username, self.password)
+        handlers: list[Any] = [
+            urllib.request.ProxyHandler({}),  # Direct LAN connection to NVR, never route NVR via corporate proxy
+            urllib.request.HTTPDigestAuthHandler(mgr),
+            urllib.request.HTTPBasicAuthHandler(mgr),
+        ]
+        if self.use_https:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        return urllib.request.build_opener(*handlers)
+
+    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, headers={"User-Agent": "HikAgent/1.0"})
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), exc.read() if exc.fp else b""
 
     def stream_id_for_channel(self, channel: int) -> int:
         sub_offset = 2 if self.snapshot_stream == "sub" else 1
@@ -131,12 +150,12 @@ class HikvisionClient:
         if not self.host:
             return {"ok": False, "error": "NVR host не задан"}
         try:
-            resp = self._get("/ISAPI/System/deviceInfo", timeout=timeout)
-            if resp.status_code == 401:
+            status, body = self._get("/ISAPI/System/deviceInfo", timeout=timeout)
+            if status == 401:
                 return {"ok": False, "error": "HTTP 401 Unauthorized (проверьте логин/пароль NVR)"}
-            if resp.status_code != 200:
-                return {"ok": False, "error": f"HTTP {resp.status_code} от /ISAPI/System/deviceInfo"}
-            return self.parse_device_info_xml(resp.text)
+            if status != 200:
+                return {"ok": False, "error": f"HTTP {status} от /ISAPI/System/deviceInfo"}
+            return self.parse_device_info_xml(body.decode("utf-8", errors="replace"))
         except Exception as exc:
             return {"ok": False, "error": redact_secrets(str(exc), self.password)}
 
@@ -210,16 +229,16 @@ class HikvisionClient:
 
         names_by_ch: dict[int, dict[str, Any]] = {}
         try:
-            r_meta = self._get("/ISAPI/ContentMgmt/InputProxy/channels", timeout=timeout)
-            if r_meta.status_code == 200:
-                names_by_ch = self.parse_input_proxy_channels_xml(r_meta.text)
+            st_m, body_m = self._get("/ISAPI/ContentMgmt/InputProxy/channels", timeout=timeout)
+            if st_m == 200:
+                names_by_ch = self.parse_input_proxy_channels_xml(body_m.decode("utf-8", errors="replace"))
         except Exception:
             pass
 
         try:
-            r_st = self._get("/ISAPI/ContentMgmt/InputProxy/channels/status", timeout=timeout)
-            if r_st.status_code == 200:
-                chans = self.parse_input_proxy_status_xml(r_st.text)
+            st_s, body_s = self._get("/ISAPI/ContentMgmt/InputProxy/channels/status", timeout=timeout)
+            if st_s == 200:
+                chans = self.parse_input_proxy_status_xml(body_s.decode("utf-8", errors="replace"))
                 for c in chans:
                     meta = names_by_ch.get(c["channel"])
                     if meta:
@@ -233,12 +252,12 @@ class HikvisionClient:
             pass
 
         try:
-            r_str = self._get("/ISAPI/Streaming/channels", timeout=timeout)
-            if r_str.status_code == 200:
-                chans = self.parse_streaming_channels_xml(r_str.text)
+            st_r, body_r = self._get("/ISAPI/Streaming/channels", timeout=timeout)
+            if st_r == 200:
+                chans = self.parse_streaming_channels_xml(body_r.decode("utf-8", errors="replace"))
                 if chans:
                     return {"ok": True, "channels": chans, "error": None}
-            elif r_str.status_code == 401:
+            elif st_r == 401:
                 return {"ok": False, "channels": [], "error": "HTTP 401 Unauthorized при опросе каналов"}
         except Exception as exc:
             err = redact_secrets(str(exc), self.password)
@@ -302,10 +321,10 @@ class HikvisionClient:
         if not self.host:
             return {"ok": False, "disks": [], "error": "NVR host не задан"}
         try:
-            resp = self._get("/ISAPI/ContentMgmt/Storage/hdd", timeout=timeout)
-            if resp.status_code != 200:
-                return {"ok": False, "disks": [], "error": f"HTTP {resp.status_code}"}
-            disks = self.parse_hdd_xml(resp.text)
+            status, body = self._get("/ISAPI/ContentMgmt/Storage/hdd", timeout=timeout)
+            if status != 200:
+                return {"ok": False, "disks": [], "error": f"HTTP {status}"}
+            disks = self.parse_hdd_xml(body.decode("utf-8", errors="replace"))
             return {"ok": True, "disks": disks, "error": None}
         except Exception as exc:
             return {"ok": False, "disks": [], "error": redact_secrets(str(exc), self.password)}
@@ -322,11 +341,11 @@ class HikvisionClient:
         isapi_err = None
 
         try:
-            resp = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
-            if resp.status_code == 200 and resp.content.startswith(b"\xff\xd8"):
-                out_path.write_bytes(resp.content)
-                return {"ok": True, "method": "isapi", "bytes": len(resp.content), "error": None}
-            isapi_err = f"ISAPI HTTP {resp.status_code}"
+            status, content = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
+            if status == 200 and content.startswith(b"\xff\xd8"):
+                out_path.write_bytes(content)
+                return {"ok": True, "method": "isapi", "bytes": len(content), "error": None}
+            isapi_err = f"ISAPI HTTP {status}"
         except Exception as exc:
             isapi_err = redact_secrets(str(exc), self.password)
 

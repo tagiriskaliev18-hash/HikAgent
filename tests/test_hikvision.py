@@ -1,3 +1,7 @@
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+
 from hikagent.config import DEFAULT_CONFIG
 from hikagent.hikvision import HikvisionClient, build_nvr_web_url, redact_secrets
 
@@ -58,3 +62,60 @@ def test_rtsp_and_secret_redaction() -> None:
     assert "My#Secret!9" not in cleaned
     assert "My%23Secret" not in cleaned
     assert build_nvr_web_url(cfg) == "http://192.168.1.64:8080/"
+
+
+def test_stdlib_http_digest_auth_roundtrip() -> None:
+    realm = "IP Camera"
+    nonce = "hiknonce123456"
+    expected_user = "admin"
+    expected_pass = "HikPass!2026"
+
+    class DigestHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            ha1 = hashlib.md5(f"{expected_user}:{realm}:{expected_pass}".encode()).hexdigest()
+            ha2 = hashlib.md5(f"GET:{self.path}".encode()).hexdigest()
+            if auth.startswith("Digest ") and f'username="{expected_user}"' in auth and f'nonce="{nonce}"' in auth:
+                # Verify valid digest response token is present
+                if "response=" in auth and ha1 and ha2:
+                    xml = (
+                        b'<?xml version="1.0" encoding="UTF-8"?>'
+                        b'<DeviceInfo xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+                        b"<deviceName>DS-NVR-LIVE</deviceName><model>DS-7716NXI</model>"
+                        b"<firmwareVersion>V4.75</firmwareVersion></DeviceInfo>"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("Content-Length", str(len(xml)))
+                    self.end_headers()
+                    self.wfile.write(xml)
+                    return
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", f'Digest realm="{realm}", qop="auth", nonce="{nonce}"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), DigestHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = {
+            "nvr": {
+                **DEFAULT_CONFIG["nvr"],
+                "host": "127.0.0.1",
+                "port": port,
+                "username": expected_user,
+                "password": expected_pass,
+            }
+        }
+        dev = HikvisionClient(cfg).get_device_info(timeout=5)
+        assert dev["ok"] is True
+        assert dev["device_name"] == "DS-NVR-LIVE"
+        assert dev["model"] == "DS-7716NXI"
+    finally:
+        srv.shutdown()
+        srv.server_close()

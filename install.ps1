@@ -1,8 +1,6 @@
-# One-Line / One-Script Installer for HikAgent (works on ANY Windows 10/11 PC)
-# One-line remote install (works even without Git, without uv, and under corporate AppLocker):
+# Zero-Dependency One-Line Installer for HikAgent (works on ANY Windows 10/11 PC, including corporate AppLocker & TLS proxy)
+# One-line remote install:
 #   irm https://raw.githubusercontent.com/tagiriskaliev18-hash/HikAgent/main/install.ps1 | iex
-# Local install inside cloned/copied folder:
-#   powershell -ExecutionPolicy Bypass -File .\install.ps1
 param(
   [string]$InstallDir = "",
   [string]$RepoUrl = "https://github.com/tagiriskaliev18-hash/HikAgent.git",
@@ -38,16 +36,20 @@ if (-not $InstallDir) {
   }
 }
 
-Write-Host "=== HikAgent Installer ===" -ForegroundColor Cyan
+Write-Host "=== HikAgent Installer (Zero-Dependency Mode) ===" -ForegroundColor Cyan
 Write-Host "Target directory: $InstallDir"
 
 function Test-ExeWorks([string]$ExePath, [string[]]$TestArgs) {
   if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
   try {
     $null = & $ExePath @TestArgs 2>$null
     return ($LASTEXITCODE -eq 0)
   } catch {
     return $false
+  } finally {
+    $ErrorActionPreference = $prevEap
   }
 }
 
@@ -92,26 +94,17 @@ if ($hasLocalSource -and ($scriptDir -ne $InstallDir)) {
   }
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "run.py"))) {
+$runnerPy = Join-Path $InstallDir "run.py"
+if (-not (Test-Path -LiteralPath $runnerPy)) {
   throw "run.py not found in '$InstallDir' after download."
 }
 
-# 3. Detect usable uv (skip if blocked by corporate Group Policy / AppLocker)
-$uvPath = $null
-foreach ($candUv in @(
-  (Get-Command uv -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
-  (Join-Path $env:USERPROFILE ".local\bin\uv.exe")
-)) {
-  if ($candUv -and (Test-ExeWorks $candUv @("--version"))) {
-    $uvPath = $candUv
-    break
-  }
-}
-
-# 4. Find a real, allowed Python 3.10+ executable (skip WindowsApps Store stub & blocked binaries)
-function Find-RealPython {
+# 3. Find an allowed Python 3.10+ interpreter (prefer existing working .venv, then Program Files Python)
+function Find-AllowedPython {
   $cands = @()
-  # Prefer Program Files / system installations first (allowed by corporate AppLocker)
+  $existingVenvPy = Join-Path $InstallDir ".venv\Scripts\python.exe"
+  if (Test-Path -LiteralPath $existingVenvPy) { $cands += $existingVenvPy }
+
   foreach ($glob in @(
     "C:\Program Files\Python3*\python.exe",
     "C:\Python3*\python.exe",
@@ -121,12 +114,6 @@ function Find-RealPython {
     foreach ($m in (Get-ChildItem -Path $glob -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)) {
       $cands += $m.FullName
     }
-  }
-  if ($uvPath) {
-    try {
-      $found = (& $uvPath python find 2>$null | Select-Object -First 1)
-      if ($found -and (Test-Path -LiteralPath $found.Trim())) { $cands += $found.Trim() }
-    } catch {}
   }
   $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
   if ($pyLauncher -and (Test-ExeWorks $pyLauncher.Source @("-3", "--version"))) {
@@ -140,117 +127,64 @@ function Find-RealPython {
   }
   foreach ($py in ($cands | Select-Object -Unique)) {
     if ((Test-Path -LiteralPath $py) -and ($py -notlike "*WindowsApps*")) {
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
       try {
         $ok = & $py -c "import sys; print(int(sys.version_info >= (3, 10)))" 2>$null
         if ($LASTEXITCODE -eq 0 -and $ok -and $ok.Trim() -eq "1") { return $py }
-      } catch {}
+      } catch {} finally {
+        $ErrorActionPreference = $prevEap
+      }
     }
   }
   return $null
 }
 
-$realPy = Find-RealPython
-if (-not $realPy) {
+$activePython = Find-AllowedPython
+if (-not $activePython) {
   Write-Host "Python 3.10+ not found - trying winget Python 3.11..." -ForegroundColor Yellow
   $wg = Get-Command winget -ErrorAction SilentlyContinue
   if ($wg) {
     try {
       & $wg.Source install -e --id Python.Python.3.11 --silent --accept-package-agreements --accept-source-agreements
-      $realPy = Find-RealPython
+      $activePython = Find-AllowedPython
     } catch {}
   }
-  if (-not $realPy) {
+  if (-not $activePython) {
     throw "Python 3.10+ not found. Please install Python 3.11+ (e.g. into C:\Program Files\Python311) and re-run."
   }
 }
-Write-Host "Using Python: $realPy" -ForegroundColor Cyan
 
-# 5. Prepare isolated dependencies:
-#    Prefer .venv if allowed; if Group Policy blocks executing .venv\Scripts\python.exe under C:\Users,
-#    automatically install packages into $InstallDir\deps and execute using the allowed system Python!
-$venvDir = Join-Path $InstallDir ".venv"
-$venvPy = Join-Path $venvDir "Scripts\python.exe"
-$depsDir = Join-Path $InstallDir "deps"
-$activePython = $null
+Write-Host "Using Python: $activePython (zero pip/PyPI dependencies required!)" -ForegroundColor Green
 
-$useVenv = $false
-if (Test-ExeWorks $venvPy @("--version")) {
-  $useVenv = $true
-} elseif (-not (Test-Path -LiteralPath $depsDir)) {
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    if ($uvPath) {
-      Write-Host "Creating .venv via uv..." -ForegroundColor Cyan
-      & $uvPath venv $venvDir --python $realPy
-    } else {
-      Write-Host "Creating .venv via python -m venv..." -ForegroundColor Cyan
-      & $realPy -m venv $venvDir
-    }
-    if ($LASTEXITCODE -eq 0 -and (Test-ExeWorks $venvPy @("--version"))) {
-      $useVenv = $true
-    } else {
-      Write-Host "Group Policy restricts running .venv python.exe - switching to portable deps/ mode..." -ForegroundColor Yellow
-      try { if (Test-Path -LiteralPath $venvDir) { Remove-Item -LiteralPath $venvDir -Recurse -Force } } catch {}
-    }
-  } catch {
-    Write-Host "Switching to portable deps/ mode with system Python..." -ForegroundColor Yellow
-    try { if (Test-Path -LiteralPath $venvDir) { Remove-Item -LiteralPath $venvDir -Recurse -Force } } catch {}
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
+# Clean up any half-broken empty .venv or deps left from earlier attempts if not using them
+$staleVenv = Join-Path $InstallDir ".venv"
+if (($activePython -notlike "$staleVenv*") -and (Test-Path -LiteralPath $staleVenv)) {
+  try { Remove-Item -LiteralPath $staleVenv -Recurse -Force } catch {}
 }
 
+# Verify HikAgent runs cleanly with $activePython + run.py
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-  if ($useVenv) {
-    Write-Host "Installing dependencies into .venv..." -ForegroundColor Cyan
-    if ($uvPath) {
-      & $uvPath pip install --python $venvPy requests
-      if ($LASTEXITCODE -ne 0) { throw "uv pip install requests failed" }
-      & $uvPath pip install --python $venvPy pillow
-      & $uvPath pip install --python $venvPy --no-deps -e $InstallDir
-    } else {
-      & $venvPy -m pip install --disable-pip-version-check -q requests
-      if ($LASTEXITCODE -ne 0) { throw "pip install requests into .venv failed" }
-      & $venvPy -m pip install --disable-pip-version-check -q pillow
-      & $venvPy -m pip install --disable-pip-version-check -q --no-deps -e $InstallDir
-    }
-    $activePython = $venvPy
-  } else {
-    Write-Host "Installing dependencies into $depsDir (using system Python)..." -ForegroundColor Cyan
-    New-Item -ItemType Directory -Force -Path $depsDir | Out-Null
-    $env:PIP_USER = "0"
-    & $realPy -m pip install --disable-pip-version-check --no-warn-script-location --upgrade --target $depsDir requests
-    if ($LASTEXITCODE -ne 0) {
-      # Check if requests is already available globally (e.g. offline corporate PC)
-      & $realPy -c "import requests" 2>$null
-      if ($LASTEXITCODE -ne 0) { throw "pip install --target deps requests failed (exit $LASTEXITCODE)" }
-      Write-Host "Using pre-installed global requests package." -ForegroundColor Yellow
-    }
-    & $realPy -m pip install --disable-pip-version-check --no-warn-script-location --upgrade --target $depsDir pillow
-    if ($LASTEXITCODE -ne 0) {
-      Write-Host "Warning: Pillow could not be installed; basic JPEG/frozen-frame checks remain active." -ForegroundColor Yellow
-    }
-    $activePython = $realPy
-  }
+  & $activePython $runnerPy --help | Out-Null
+  $rc = $LASTEXITCODE
 } finally {
   $ErrorActionPreference = $prevEap
 }
+if ($rc -ne 0) { throw "Verification failed: cannot run $runnerPy with $activePython (exit $rc)" }
 
-# Verify import works cleanly with $activePython + run.py
-$runnerPy = Join-Path $InstallDir "run.py"
-& $activePython $runnerPy --help | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Verification failed: cannot run $runnerPy with $activePython" }
+# Check optional Pillow availability (pure-Python JPEG/frozen fallback works without it)
+$hasPil = Test-ExeWorks $activePython @("-c", "import PIL.Image")
+Write-Host ("Pillow : " + $(if ($hasPil) { "INSTALLED (full pixel luma/std/diff analysis)" } else { "OPTIONAL (using built-in stdlib JPEG & frozen-frame detector)" }))
 
-# 6. Write portable 1-script launcher hik-agent.cmd
+# 4. Write portable 1-script launcher hik-agent.cmd
 $cmdPath = Join-Path $InstallDir "hik-agent.cmd"
 $cmdBody = "@echo off`r`nchcp 65001 >nul`r`n`"$activePython`" `"%~dp0run.py`" %*`r`n"
 [IO.File]::WriteAllText($cmdPath, $cmdBody, [Text.Encoding]::ASCII)
 Write-Host "Created launcher -> $cmdPath" -ForegroundColor Green
 
-# 7. Add InstallDir to User PATH
+# 5. Add InstallDir to User PATH
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$InstallDir*") {
   $newPath = if ($userPath) { $userPath.TrimEnd(";") + ";" + $InstallDir } else { $InstallDir }
@@ -259,7 +193,7 @@ if ($userPath -notlike "*$InstallDir*") {
   Write-Host "Added to User PATH -> $InstallDir" -ForegroundColor Green
 }
 
-# 8. Create Desktop shortcut pointing DIRECTLY to $activePython (avoids AppLocker blocking .cmd in C:\Users)
+# 6. Create Desktop shortcut pointing DIRECTLY to $activePython (works even if AppLocker blocks .cmd under C:\Users)
 if (-not $NoShortcut) {
   $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Hikvision Monitor.lnk"
   $sh = New-Object -ComObject WScript.Shell
@@ -272,18 +206,19 @@ if (-not $NoShortcut) {
   Write-Host "Desktop shortcut -> $desktopLnk" -ForegroundColor Green
 }
 
-# 9. Environment summary (Ollama & ffmpeg)
+# 7. Environment summary (Ollama & ffmpeg)
 $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
 Write-Host ("ffmpeg : " + $(if ($ff) { $ff.Source } else { "NOT FOUND (optional RTSP fallback; HTTP ISAPI snapshots work without it)" }))
 try {
-  $tags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 3
+  $tags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
   $names = ($tags.models | ForEach-Object { $_.name }) -join ", "
   Write-Host "Ollama : ONLINE ($names)" -ForegroundColor Cyan
 } catch {
-  Write-Host "Ollama : OFFLINE (for local AI chat install Ollama and pull e.g. 'ollama pull qwen3:8b')" -ForegroundColor Yellow
+  Write-Host "Ollama : OFFLINE (snapshots, dashboard & Windows alerts work without Ollama; install Ollama for AI chat)" -ForegroundColor Yellow
 }
 
-Write-Host "`nDone! Launch dashboard anytime via Desktop shortcut 'Hikvision Monitor' or run 'hik-agent'." -ForegroundColor Green
+Write-Host "`nInstalled cleanly! Launch dashboard via Desktop shortcut 'Hikvision Monitor' or run:" -ForegroundColor Green
+Write-Host "  `"$activePython`" `"$runnerPy`" ui" -ForegroundColor Cyan
 
 if (-not $SkipSetup) {
   & $activePython $runnerPy setup

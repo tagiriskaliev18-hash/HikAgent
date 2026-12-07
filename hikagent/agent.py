@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.error
+import urllib.request
 from typing import Any
-
-import requests
 
 from .capture import list_archive_dates, load_run, run_capture
 from .config import is_nvr_configured, resolve_snapshots_dir
@@ -132,13 +132,30 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 ]
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _http_json(method: str, url: str, payload: dict[str, Any] | None = None, timeout: float = 15.0) -> tuple[int, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"User-Agent": "HikAgent/1.0"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return int(exc.code), raw
+
+
 def list_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
     url = ollama_url.rstrip("/") + "/api/tags"
     try:
-        resp = requests.get(url, timeout=1.2)
-        if resp.status_code != 200:
-            return {"online": False, "models": [], "error": f"HTTP {resp.status_code}"}
-        data = resp.json()
+        status, data = _http_json("GET", url, timeout=1.2)
+        if status != 200 or not isinstance(data, dict):
+            return {"online": False, "models": [], "error": f"HTTP {status}"}
         models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
         return {"online": True, "models": models, "error": None}
     except Exception as exc:
@@ -298,16 +315,15 @@ class HikvisionAgent:
                 "options": {"temperature": self.temperature},
             }
             try:
-                resp = requests.post(endpoint, json=payload, timeout=90)
-                if resp.status_code != 200:
+                status, data = _http_json("POST", endpoint, payload=payload, timeout=90.0)
+                if status != 200 or not isinstance(data, dict):
                     return {
                         "ok": False,
-                        "reply": f"Ошибка Ollama (HTTP {resp.status_code}): {resp.text[:300]}",
+                        "reply": f"Ошибка Ollama (HTTP {status}): {str(data)[:300]}",
                         "tool_calls": tool_trace,
                         "model": self.model,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
                     }
-                data = resp.json()
             except Exception as exc:
                 return {
                     "ok": False,

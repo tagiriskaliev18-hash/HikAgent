@@ -114,6 +114,36 @@ def _draw_scene(cam: dict[str, Any], slot: str, out_path: Path, seed_offset: int
     img.save(out_path, format="JPEG", quality=88)
 
 
+def _write_svg_scene(cam: dict[str, Any], slot: str, out_path: Path) -> None:
+    mode = cam["mode"]
+    stamp = "08:30:04" if slot == "morning" else "20:30:06"
+    is_evening = slot == "evening"
+    bg = "#06070a" if mode == "dark" else ("#0d0e15" if mode == "offline" else ("#10141e" if is_evening else "#222a38"))
+    sky = "#06070a" if mode in ("dark", "offline") else ("#141a28" if is_evening else "#2e3a4e")
+    label = f"CAM {cam['channel']:02d} // {cam['name'].upper()}   2026-12-07 {stamp}"
+    mid = ""
+    if mode == "offline":
+        mid = '<text x="320" y="180" text-anchor="middle" fill="#ef4444" font-family="monospace" font-size="14">NO VIDEO SIGNAL  //  RTSP TIMEOUT</text>'
+    elif mode != "dark":
+        vx = 180 if mode == "frozen" else (160 + (cam["channel"] * 27) % 140)
+        mid = (
+            '<line x1="0" y1="148" x2="640" y2="148" stroke="#3b4860" stroke-width="1"/>'
+            '<rect x="64" y="84" width="140" height="64" fill="#1c2230" stroke="#4a5870"/>'
+            '<rect x="280" y="96" width="120" height="52" fill="#181e2a" stroke="#404e64"/>'
+            f'<rect x="{vx}" y="218" width="84" height="42" fill="#5c7090" stroke="#aac2e0"/>'
+        )
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">'
+        f'<rect width="640" height="360" fill="{bg}"/>'
+        f'<rect width="640" height="148" fill="{sky}"/>'
+        f"{mid}"
+        '<rect width="640" height="28" fill="#090b10"/>'
+        f'<text x="14" y="18" fill="#cdd8e8" font-family="monospace" font-size="12">{label}</text>'
+        "</svg>"
+    )
+    out_path.write_text(svg, encoding="utf-8")
+
+
 def ensure_demo_archive(snapshots_dir: Path) -> dict[str, Any]:
     """Create deterministic demo runs in snapshots/_demo so UI works out-of-the-box before NVR setup."""
     demo_root = snapshots_dir / "_demo"
@@ -126,19 +156,23 @@ def ensure_demo_archive(snapshots_dir: Path) -> dict[str, Any]:
         cams_out: list[dict[str, Any]] = []
         for cam in DEMO_CAMERAS:
             ch = cam["channel"]
-            fname = f"ch{ch:02d}_demo.jpg"
-            jpg_path = run_dir / fname
-            if not jpg_path.exists():
-                _draw_scene(cam, slot, jpg_path, seed_offset=0 if cam["mode"] == "frozen" else idx * 41)
+            ext = "jpg" if _HAS_PIL else "svg"
+            fname = f"ch{ch:02d}_demo.{ext}"
+            img_path = run_dir / fname
+            if not img_path.exists():
+                if _HAS_PIL:
+                    _draw_scene(cam, slot, img_path, seed_offset=0 if cam["mode"] == "frozen" else idx * 41)
+                else:
+                    _write_svg_scene(cam, slot, img_path)
 
-            prev_jpg = (demo_root / date_str / "morning" / fname) if slot == "evening" else None
+            prev_img = (demo_root / date_str / "morning" / fname) if slot == "evening" else None
             if cam["mode"] == "offline":
                 status = "offline"
                 issues = ["Канал оффлайн (RTSP таймаут порта 554)"]
                 metrics = {"width": 640, "height": 360, "mean_luma": 18.2, "std_luma": 8.4, "frozen_diff": None}
                 online = False
-            else:
-                an = analyze_image(jpg_path, prev_image_path=prev_jpg)
+            elif _HAS_PIL:
+                an = analyze_image(img_path, prev_image_path=prev_img)
                 status = an["status"]
                 issues = an["issues"]
                 if cam["mode"] == "frozen" and slot == "morning":
@@ -152,6 +186,20 @@ def ensure_demo_archive(snapshots_dir: Path) -> dict[str, Any]:
                     "frozen_diff": an["frozen_diff"],
                 }
                 online = True
+            else:
+                online = True
+                if cam["mode"] == "dark":
+                    status = "warning"
+                    issues = ["Чёрный / слишком тёмный кадр (возможно, отключена ИК-подсветка или закрыт объектив)"]
+                    metrics = {"width": 640, "height": 360, "mean_luma": 6.5, "std_luma": 2.1, "frozen_diff": None}
+                elif cam["mode"] == "frozen" and slot == "evening":
+                    status = "warning"
+                    issues = ["Зависший кадр (совпадает с предыдущим снимком)"]
+                    metrics = {"width": 640, "height": 360, "mean_luma": 44.0, "std_luma": 16.5, "frozen_diff": 0.0}
+                else:
+                    status = "ok"
+                    issues = []
+                    metrics = {"width": 640, "height": 360, "mean_luma": 42.0, "std_luma": 18.0, "frozen_diff": 12.4}
 
             cams_out.append(
                 {
@@ -164,7 +212,7 @@ def ensure_demo_archive(snapshots_dir: Path) -> dict[str, Any]:
                     "issues": issues,
                     "method": "isapi" if online else "none",
                     "image_url": f"/snapshots/_demo/{date_str}/{slot}/{fname}",
-                    "image_path": str(jpg_path),
+                    "image_path": str(img_path),
                     "captured_at": "08:30:04" if slot == "morning" else "20:30:06",
                     "metrics": metrics,
                 }

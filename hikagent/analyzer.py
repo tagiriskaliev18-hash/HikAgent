@@ -30,6 +30,35 @@ def _load_gray_thumb(path: Path) -> tuple[Any, int, int]:
         return thumb, int(w), int(h)
 
 
+def _jpeg_dimensions(raw: bytes) -> tuple[int, int]:
+    """Extract (width, height) from JPEG SOF marker in pure Python."""
+    i = 2
+    n = len(raw)
+    while i + 9 < n:
+        if raw[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and raw[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = raw[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = int.from_bytes(raw[i : i + 2], "big")
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3) and i + 7 <= n:
+            h = int.from_bytes(raw[i + 3 : i + 5], "big")
+            w = int.from_bytes(raw[i + 5 : i + 7], "big")
+            return w, h
+        if seg_len < 2:
+            break
+        i += seg_len
+    return 0, 0
+
+
 def _fallback_analyze(image_path: Path, prev_image_path: Path | None) -> dict[str, Any]:
     raw = image_path.read_bytes()
     if len(raw) < 512 or not raw.startswith(b"\xff\xd8"):
@@ -42,6 +71,7 @@ def _fallback_analyze(image_path: Path, prev_image_path: Path | None) -> dict[st
             "std_luma": None,
             "frozen_diff": None,
         }
+    w, h = _jpeg_dimensions(raw)
     issues: list[str] = []
     frozen_diff: float | None = None
     if prev_image_path is not None and prev_image_path.exists():
@@ -55,8 +85,8 @@ def _fallback_analyze(image_path: Path, prev_image_path: Path | None) -> dict[st
     return {
         "status": "warning" if issues else "ok",
         "issues": issues,
-        "width": 0,
-        "height": 0,
+        "width": w,
+        "height": h,
         "mean_luma": None,
         "std_luma": None,
         "frozen_diff": frozen_diff,
