@@ -39,6 +39,26 @@ if (-not $InstallDir) {
 Write-Host "=== HikAgent Installer (Zero-Dependency Mode) ===" -ForegroundColor Cyan
 Write-Host "Target directory: $InstallDir"
 
+# Stop any previously running old HikAgent server on port 8787 so upgraded UI loads immediately
+try {
+  $oldConns = Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue
+  foreach ($c in $oldConns) {
+    if ($c.OwningProcess -gt 0) {
+      Write-Host "Stopping old HikAgent process (PID $($c.OwningProcess)) on port 8787..." -ForegroundColor Yellow
+      Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
+    }
+  }
+} catch {}
+try {
+  Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*HikAgent*" -or $_.CommandLine -like "*hikagent*" } |
+    ForEach-Object {
+      Write-Host "Stopping old HikAgent background process (PID $($_.ProcessId))..." -ForegroundColor Yellow
+      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+Start-Sleep -Milliseconds 400
+
 function Test-ExeWorks([string]$ExePath, [string[]]$TestArgs) {
   if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
   $prevEap = $ErrorActionPreference

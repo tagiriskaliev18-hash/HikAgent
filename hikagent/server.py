@@ -264,7 +264,8 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store" if content_type.startswith(("application/json", "image/jpeg")) else "public, max-age=3600")
+            cache_ctrl = "public, max-age=86400" if content_type in ("font/woff2", "image/x-icon") else "no-store, no-cache, must-revalidate"
+            self.send_header("Cache-Control", cache_ctrl)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
@@ -477,7 +478,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "2.0", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
