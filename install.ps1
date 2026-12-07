@@ -14,14 +14,24 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+# Fix broken 8.3 short-path TEMP/TMP on profiles with dots in username (e.g. C:\Users\t.iskaliev -> T2FE9~1.ISK)
+$longTemp = Join-Path $env:USERPROFILE "AppData\Local\Temp"
+if (-not (Test-Path -LiteralPath $longTemp)) {
+  New-Item -ItemType Directory -Force -Path $longTemp | Out-Null
+}
+if (($env:TEMP -like "*~*") -or (-not (Test-Path -LiteralPath $env:TEMP))) {
+  $env:TEMP = $longTemp
+  $env:TMP  = $longTemp
+}
+
 $scriptPath = $MyInvocation.MyCommand.Path
 $scriptDir = if ($scriptPath) { Split-Path -Parent $scriptPath } else { "" }
 
 # 1. Pick target installation directory
 if (-not $InstallDir) {
-  if ($scriptDir -and (Test-Path (Join-Path $scriptDir "hikagent\cli.py"))) {
+  if ($scriptDir -and (Test-Path -LiteralPath (Join-Path $scriptDir "hikagent\cli.py"))) {
     $InstallDir = $scriptDir
-  } elseif (Test-Path "D:\") {
+  } elseif (Test-Path -LiteralPath "D:\") {
     $InstallDir = "D:\HikAgent"
   } else {
     $InstallDir = Join-Path $env:USERPROFILE "HikAgent"
@@ -32,47 +42,63 @@ Write-Host "=== HikAgent Installer ===" -ForegroundColor Cyan
 Write-Host "Target directory: $InstallDir"
 
 # 2. Fetch or update project files (without touching existing config.json / snapshots / .venv)
-$hasLocalSource = $scriptDir -and (Test-Path (Join-Path $scriptDir "hikagent\cli.py"))
-$alreadyInstalled = Test-Path (Join-Path $InstallDir "hikagent\cli.py")
+$hasLocalSource = $scriptDir -and (Test-Path -LiteralPath (Join-Path $scriptDir "hikagent\cli.py"))
+$alreadyInstalled = Test-Path -LiteralPath (Join-Path $InstallDir "hikagent\cli.py")
 
 if (-not $alreadyInstalled) {
+  New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
   if ($hasLocalSource -and ($scriptDir -ne $InstallDir)) {
-    New-Item -ItemType Directory -Force $InstallDir | Out-Null
-    Copy-Item -Path "$scriptDir\*" -Destination $InstallDir -Recurse -Force -Exclude ".venv","snapshots","config.json","alerts.log",".git"
+    Get-ChildItem -LiteralPath $scriptDir -Force | Where-Object {
+      $_.Name -notin @(".venv", "snapshots", "config.json", "alerts.log", ".git", ".pytest_cache", "hikagent.egg-info")
+    } | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination $InstallDir -Recurse -Force
+    }
   } elseif (Get-Command git -ErrorAction SilentlyContinue) {
     Write-Host "Cloning $RepoUrl -> $InstallDir ..." -ForegroundColor Cyan
-    if ((Test-Path $InstallDir) -and ((Get-ChildItem $InstallDir -Force | Measure-Object).Count -gt 0)) {
-      $tmpClone = Join-Path $env:TEMP ("hikagent-clone-" + [Guid]::NewGuid().ToString("N"))
-      & git clone --depth 1 $RepoUrl $tmpClone
-      if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit $LASTEXITCODE" }
-      Copy-Item -Path "$tmpClone\*" -Destination $InstallDir -Recurse -Force -Exclude "config.json","snapshots",".venv"
-      Remove-Item $tmpClone -Recurse -Force -ErrorAction SilentlyContinue
+    if ((Get-ChildItem -LiteralPath $InstallDir -Force | Measure-Object).Count -gt 0) {
+      $tmpClone = Join-Path $InstallDir ("_tmp_clone_" + [Guid]::NewGuid().ToString("N"))
+      try {
+        & git clone --depth 1 $RepoUrl $tmpClone
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit $LASTEXITCODE" }
+        Get-ChildItem -LiteralPath $tmpClone -Force | Where-Object {
+          $_.Name -notin @("config.json", "snapshots", ".venv")
+        } | ForEach-Object {
+          Copy-Item -LiteralPath $_.FullName -Destination $InstallDir -Recurse -Force
+        }
+      } finally {
+        try { if (Test-Path -LiteralPath $tmpClone) { Remove-Item -LiteralPath $tmpClone -Recurse -Force } } catch {}
+      }
     } else {
       & git clone --depth 1 $RepoUrl $InstallDir
       if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit $LASTEXITCODE" }
     }
   } else {
     Write-Host "Git not found - downloading archive from GitHub..." -ForegroundColor Cyan
-    $tmpZip = Join-Path $env:TEMP ("hikagent-" + [Guid]::NewGuid().ToString("N") + ".zip")
-    $tmpExt = Join-Path $env:TEMP ("hikagent-ext-" + [Guid]::NewGuid().ToString("N"))
+    $tmpRoot = Join-Path $InstallDir ("_tmp_dl_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+    $tmpZip = Join-Path $tmpRoot "hikagent.zip"
+    $tmpExt = Join-Path $tmpRoot "extracted"
     try {
       Invoke-WebRequest -Uri $ZipUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 60
-      Expand-Archive -Path $tmpZip -DestinationPath $tmpExt -Force
-      $extracted = Get-ChildItem $tmpExt -Directory | Select-Object -First 1
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      [IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpExt)
+      $extracted = Get-ChildItem -LiteralPath $tmpExt -Directory | Select-Object -First 1
       if (-not $extracted) { throw "Empty GitHub archive" }
-      New-Item -ItemType Directory -Force $InstallDir | Out-Null
-      Copy-Item -Path "$($extracted.FullName)\*" -Destination $InstallDir -Recurse -Force -Exclude "config.json","snapshots",".venv"
+      Get-ChildItem -LiteralPath $extracted.FullName -Force | Where-Object {
+        $_.Name -notin @("config.json", "snapshots", ".venv")
+      } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $InstallDir -Recurse -Force
+      }
     } finally {
-      Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
-      Remove-Item $tmpExt -Recurse -Force -ErrorAction SilentlyContinue
+      try { if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force } } catch {}
     }
   }
-} elseif (-not $hasLocalSource -and (Test-Path (Join-Path $InstallDir ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+} elseif (-not $hasLocalSource -and (Test-Path -LiteralPath (Join-Path $InstallDir ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
   Write-Host "Updating existing git clone in $InstallDir ..." -ForegroundColor Cyan
   & git -C $InstallDir pull --ff-only 2>$null
 }
 
-if (-not (Test-Path (Join-Path $InstallDir "hikagent\cli.py"))) {
+if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "hikagent\cli.py"))) {
   throw "hikagent\cli.py not found in '$InstallDir' after download."
 }
 
