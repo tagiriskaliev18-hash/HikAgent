@@ -135,7 +135,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 def list_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
     url = ollama_url.rstrip("/") + "/api/tags"
     try:
-        resp = requests.get(url, timeout=3)
+        resp = requests.get(url, timeout=1.2)
         if resp.status_code != 200:
             return {"online": False, "models": [], "error": f"HTTP {resp.status_code}"}
         data = resp.json()

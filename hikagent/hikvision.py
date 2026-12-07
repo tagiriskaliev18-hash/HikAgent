@@ -68,17 +68,14 @@ def open_nvr_ie(cfg: dict[str, Any]) -> dict[str, Any]:
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return {"ok": False, "error": "Invalid NVR URL"}
 
-    safe_url = url.replace('"', "")
-    vbs_body = (
-        'Set ie = CreateObject("InternetExplorer.Application")\r\n'
-        f'ie.Navigate "{safe_url}"\r\n'
-        "ie.Visible = True\r\n"
+    safe_url = url.replace("'", "").replace('"', "")
+    ps_cmd = (
+        "$ie = New-Object -ComObject InternetExplorer.Application; "
+        f"$ie.Navigate('{safe_url}'); "
+        "$ie.Visible = $true"
     )
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".vbs", delete=False, encoding="ascii") as tf:
-            tf.write(vbs_body)
-            vbs_path = Path(tf.name)
-        subprocess.Popen(["wscript.exe", "//Nologo", str(vbs_path)])
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd])
         return {"ok": True, "url": url}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

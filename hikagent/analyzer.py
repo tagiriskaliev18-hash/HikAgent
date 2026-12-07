@@ -1,11 +1,17 @@
-"""Snapshot quality & anomaly detector using Pillow."""
+"""Snapshot quality & anomaly detector using Pillow (with pure-Python fallback if PIL is blocked)."""
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageStat
+try:
+    from PIL import Image, ImageChops, ImageStat
+    _HAS_PIL = True
+except Exception:  # pragma: no cover - fallback for strict corporate DLL policies
+    Image = ImageChops = ImageStat = None  # type: ignore[assignment]
+    _HAS_PIL = False
 
 DEFAULT_THRESHOLDS = {
     "black_mean_threshold": 14.0,
@@ -17,11 +23,44 @@ DEFAULT_THRESHOLDS = {
 _THUMB_SIZE = (160, 90)
 
 
-def _load_gray_thumb(path: Path) -> tuple[Image.Image, int, int]:
+def _load_gray_thumb(path: Path) -> tuple[Any, int, int]:
     with Image.open(path) as img:
         w, h = img.size
         thumb = img.convert("L").resize(_THUMB_SIZE, Image.Resampling.BILINEAR)
         return thumb, int(w), int(h)
+
+
+def _fallback_analyze(image_path: Path, prev_image_path: Path | None) -> dict[str, Any]:
+    raw = image_path.read_bytes()
+    if len(raw) < 512 or not raw.startswith(b"\xff\xd8"):
+        return {
+            "status": "error",
+            "issues": ["Повреждённый или пустой файл кадра"],
+            "width": 0,
+            "height": 0,
+            "mean_luma": None,
+            "std_luma": None,
+            "frozen_diff": None,
+        }
+    issues: list[str] = []
+    frozen_diff: float | None = None
+    if prev_image_path is not None and prev_image_path.exists():
+        h_cur = hashlib.sha256(raw).digest()
+        h_prev = hashlib.sha256(prev_image_path.read_bytes()).digest()
+        if h_cur == h_prev:
+            frozen_diff = 0.0
+            issues.append("Зависший кадр (совпадает с предыдущим снимком)")
+        else:
+            frozen_diff = 10.0
+    return {
+        "status": "warning" if issues else "ok",
+        "issues": issues,
+        "width": 0,
+        "height": 0,
+        "mean_luma": None,
+        "std_luma": None,
+        "frozen_diff": frozen_diff,
+    }
 
 
 def analyze_image(
@@ -41,6 +80,9 @@ def analyze_image(
             "std_luma": None,
             "frozen_diff": None,
         }
+
+    if not _HAS_PIL:
+        return _fallback_analyze(image_path, prev_image_path)
 
     try:
         thumb, width, height = _load_gray_thumb(image_path)

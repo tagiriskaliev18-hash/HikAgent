@@ -1,4 +1,3 @@
 @echo off
 chcp 65001 >nul
-set "PYTHONPATH=%~dp0"
-"%~dp0.venv\Scripts\python.exe" -m hikagent %*
+"D:\HikAgent\.venv\Scripts\python.exe" "%~dp0run.py" %*

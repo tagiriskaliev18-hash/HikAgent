@@ -7,7 +7,12 @@ import random
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    _HAS_PIL = True
+except Exception:  # pragma: no cover
+    Image = ImageDraw = ImageFont = None  # type: ignore[assignment]
+    _HAS_PIL = False
 
 from .analyzer import analyze_image
 
@@ -39,6 +44,8 @@ def _load_osd_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeFo
 
 
 def _draw_scene(cam: dict[str, Any], slot: str, out_path: Path, seed_offset: int) -> None:
+    if not _HAS_PIL:
+        return
     w, h = 640, 360
     mode = cam["mode"]
     rng = random.Random(cam["channel"] * 97 + seed_offset)

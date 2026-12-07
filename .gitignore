@@ -1,5 +1,6 @@
 config.json
 .venv/
+deps/
 snapshots/
 alerts.log
 __pycache__/
