@@ -1,17 +1,21 @@
 const state = {
+  section: "live", // "live" | "snapshots"
+  activeNvr: "all",
   data: null,
   run: null,
-  filter: "all",
-  cols: 3,
-  selectedDate: "",
-  selectedSlot: "morning",
-  activeCam: null,
-  chatHistory: [],
-  liveWall: false,
-  liveWallTimer: null,
-  liveWallSavedChannels: new Set(),
+  liveRunning: true,
+  liveTimer: null,
   liveQuality: "sub",
-  modalSlot: "current",
+  liveFilter: "all",
+  liveSavedKeys: new Set(),
+  snapFilter: "all",
+  selectedDate: "",
+  selectedSlot: "evening",
+  cols: 3,
+  activeCam: null,
+  modalSlot: "live",
+  chatHistory: [],
+  aiOpen: window.innerWidth >= 1100,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -21,7 +25,7 @@ function showToast(msg) {
   bar.textContent = msg;
   bar.classList.remove("hidden");
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => bar.classList.add("hidden"), 4000);
+  showToast._t = setTimeout(() => bar.classList.add("hidden"), 4200);
 }
 
 async function api(path, opts = {}) {
@@ -30,9 +34,7 @@ async function api(path, opts = {}) {
     ...opts,
   });
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  if (!res.ok && !data.error) {
-    data.error = `HTTP ${res.status}`;
-  }
+  if (!res.ok && !data.error) data.error = `HTTP ${res.status}`;
   return data;
 }
 
@@ -48,51 +50,95 @@ function statusLabel(status) {
   return "OFF";
 }
 
+function applyAiDrawerState() {
+  $("workspace").classList.toggle("ai-open", state.aiOpen);
+  $("btnToggleAi").classList.toggle("btn-primary", state.aiOpen);
+  $("btnToggleAi").classList.toggle("btn-ghost", !state.aiOpen);
+}
+
+function switchSection(sec) {
+  state.section = sec;
+  $("tabLive").classList.toggle("active", sec === "live");
+  $("tabSnaps").classList.toggle("active", sec === "snapshots");
+  $("secLive").classList.toggle("hidden", sec !== "live");
+  $("secSnapshots").classList.toggle("hidden", sec !== "snapshots");
+
+  if (sec === "live") {
+    renderLiveGrid();
+    scheduleLiveTick(250);
+  } else {
+    clearLiveTimer();
+    renderSnapGrid();
+  }
+}
+
 function renderTopbar() {
   const d = state.data;
   const run = state.run || {};
   const summ = run.summary || { total: 0, ok: 0, warning: 0, offline: 0 };
+  const probs = (summ.warning ?? 0) + (summ.offline ?? 0);
 
   $("cntOk").textContent = summ.ok ?? 0;
   $("cntWarn").textContent = summ.warning ?? 0;
   $("cntOff").textContent = summ.offline ?? 0;
-  $("fltAllCnt").textContent = summ.total ?? 0;
-  $("fltProbCnt").textContent = (summ.warning ?? 0) + (summ.offline ?? 0);
 
-  const pill = $("modePill");
-  if (d?.demo_mode) {
-    pill.textContent = "DEMO";
-    pill.className = "pill pill-demo";
-    $("demoBanner").classList.remove("hidden");
-  } else if (run.ok) {
-    pill.textContent = "NVR ONLINE";
-    pill.className = "pill pill-ok";
-    $("demoBanner").classList.add("hidden");
-  } else {
-    pill.textContent = "NVR OFFLINE";
-    pill.className = "pill pill-off";
-    $("demoBanner").classList.add("hidden");
-  }
+  $("liveAllCnt").textContent = summ.total ?? 0;
+  $("liveProbCnt").textContent = probs;
+  $("snapAllCnt").textContent = summ.total ?? 0;
+  $("snapProbCnt").textContent = probs;
 
-  $("hostLabel").textContent = run.host || "—";
+  $("demoBanner").classList.toggle("hidden", !d?.demo_mode);
 
   const disks = run.hdd || [];
   const hddChip = $("hddChip");
   if (!disks.length) {
-    hddChip.innerHTML = `<span class="dot dot-warn"></span><span class="mono">HDD: —</span>`;
+    hddChip.innerHTML = `<span class="dot dot-warn"></span><span class="mono">Диск: —</span>`;
   } else {
     const allOk = disks.every((x) => x.healthy);
-    hddChip.innerHTML = `<span class="dot ${allOk ? "dot-ok" : "dot-off"}"></span><span class="mono">HDD: ${allOk ? "OK" : "ERR"}</span>`;
+    hddChip.innerHTML = `<span class="dot ${allOk ? "dot-ok" : "dot-off"}"></span><span class="mono">Диск: ${allOk ? "OK" : "ERR"}</span>`;
   }
 
   const llm = d?.llm || {};
-  $("llmModelLabel").textContent = (llm.model || "Ollama").split("/").pop();
-  $("chatSub").textContent = `${llm.model || "Ollama"} · ${llm.online ? "ONLINE" : "OFFLINE"}`;
+  const llmMode = llm.online ? (llm.provider === "openai" ? "API ONLINE" : "ONLINE") : "DIAG-TOOLS";
+  $("chatSub").textContent = `${llm.online ? (llm.model || "LLM") : "Встроенная диагностика"} · ${llmMode}`;
 
   const sched = d?.schedule?.config || {};
   const tasks = d?.schedule?.tasks || {};
   const installed = Object.values(tasks).some((t) => t.installed);
   $("schedPill").textContent = `${sched.morning || "08:30"} / ${sched.evening || "20:30"}${installed ? " · ON" : ""}`;
+}
+
+function renderNvrTabs() {
+  const box = $("nvrTabs");
+  const nvrs = state.data?.nvrs || [];
+  box.innerHTML = "";
+
+  if (nvrs.length > 1) {
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = `nvr-tab ${state.activeNvr === "all" ? "active" : ""}`;
+    const totCams = nvrs.reduce((a, n) => a + (n.total || 0), 0);
+    allBtn.innerHTML = `<span class="dot dot-cyan"></span><span>Все регистраторы</span><span class="nvr-tab-meta">${nvrs.length} · ${totCams} кам.</span>`;
+    allBtn.addEventListener("click", () => selectNvr("all"));
+    box.appendChild(allBtn);
+  }
+
+  for (const nvr of nvrs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `nvr-tab ${state.activeNvr === nvr.id ? "active" : ""}`;
+    const dotCls = !nvr.ok ? "dot-off" : nvr.problems > 0 ? "dot-warn" : "dot-ok";
+    btn.innerHTML = `<span class="dot ${dotCls}"></span><span class="nvr-tab-name"></span><span class="nvr-tab-meta">${nvr.host}</span>`;
+    btn.querySelector(".nvr-tab-name").textContent = nvr.name;
+    btn.addEventListener("click", () => selectNvr(nvr.id));
+    box.appendChild(btn);
+  }
+}
+
+async function selectNvr(nvrId) {
+  state.activeNvr = nvrId;
+  state.liveSavedKeys.clear();
+  await loadState(false);
 }
 
 function renderDateSelect() {
@@ -119,82 +165,180 @@ function renderDateSelect() {
   sel.value = state.selectedDate;
 }
 
-function renderCameraGrid() {
-  const grid = $("cameraGrid");
-  grid.className = `camera-grid cols-${state.cols}`;
-  const cams = (state.run?.cameras || []).filter((c) =>
-    state.filter === "problems" ? c.status !== "ok" : true
-  );
+function buildCameraCard(cam, isLiveSection) {
+  const card = document.createElement("article");
+  const cls = cam.status === "warning" ? "is-warn" : cam.status !== "ok" ? "is-off" : "";
+  card.className = `cam-card ${cls}`.trim();
+  card.tabIndex = 0;
 
-  if (!cams.length) {
-    grid.innerHTML = `<div class="muted mono" style="padding:24px 8px;">${
-      state.filter === "problems" ? "Проблемных камер в этом срезе нет." : "Камеры не найдены — нажмите «Снять все» или настройте NVR."
-    }</div>`;
-    return;
-  }
+  const nvrId = cam.nvr_id || state.activeNvr || "nvr-1";
+  const key = `${nvrId}:${cam.channel}`;
+  const frame = document.createElement("div");
+  frame.className = "cam-frame";
 
-  grid.innerHTML = "";
-  for (const cam of cams) {
-    const card = document.createElement("article");
-    const cls = cam.status === "warning" ? "is-warn" : cam.status !== "ok" ? "is-off" : "";
-    card.className = `cam-card ${cls}`.trim();
-    card.tabIndex = 0;
-
-    const frame = document.createElement("div");
-    frame.className = "cam-frame";
-    if (cam.image_url || state.liveWall) {
+  if (isLiveSection) {
+    if (cam.online !== false || cam.image_url) {
       const img = document.createElement("img");
+      img.dataset.liveKey = key;
+      img.dataset.nvrId = nvrId;
       img.dataset.camCh = String(cam.channel);
-      if (state.liveWall && cam.online !== false) {
-        const shouldSave = !state.liveWallSavedChannels.has(cam.channel);
-        if (shouldSave) state.liveWallSavedChannels.add(cam.channel);
-        img.src = `/api/live-frame/${cam.channel}?stream=sub&save=${shouldSave ? 1 : 0}&t=${Date.now()}`;
+      img.dataset.camIp = cam.ip || "";
+      img.dataset.camName = cam.name || "";
+      if (state.liveRunning && cam.online !== false) {
+        const shouldSave = !state.liveSavedKeys.has(key);
+        if (shouldSave) state.liveSavedKeys.add(key);
+        img.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&save=${shouldSave ? 1 : 0}&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
       } else if (cam.image_url) {
         img.src = `${cam.image_url}?t=${encodeURIComponent(state.run?.timestamp || Date.now())}`;
       }
+      img.alt = cam.name;
+      frame.appendChild(img);
+    } else {
+      const ph = document.createElement("div");
+      ph.className = "cam-placeholder";
+      ph.textContent = "НЕТ СИГНАЛА";
+      frame.appendChild(ph);
+    }
+  } else {
+    if (cam.image_url) {
+      const img = document.createElement("img");
+      img.src = `${cam.image_url}?t=${encodeURIComponent(state.run?.timestamp || Date.now())}`;
       img.alt = cam.name;
       img.loading = "lazy";
       frame.appendChild(img);
     } else {
       const ph = document.createElement("div");
       ph.className = "cam-placeholder";
-      ph.textContent = cam.status === "offline" ? "NO SIGNAL" : "НЕТ СНИМКА";
+      ph.textContent = cam.status === "offline" ? "НЕТ СИГНАЛА" : "НЕТ СНИМКА";
       frame.appendChild(ph);
     }
+  }
 
-    const scrim = document.createElement("div");
-    scrim.className = "cam-scrim";
-    const issueTxt = (cam.issues && cam.issues[0]) || cam.ip || "—";
-    scrim.innerHTML = `
-      <div class="cam-row">
-        <div class="cam-id-name">
-          <span class="cam-ch">CH ${String(cam.channel).padStart(2, "0")}</span>
-          <span class="cam-name"></span>
-        </div>
-        <span class="cam-status"><span class="dot ${statusDotClass(cam.status)}"></span>${state.liveWall && cam.online !== false ? "LIVE" : statusLabel(cam.status)}</span>
-      </div>
-      <div class="cam-sub">
-        <span class="${cam.issues?.length ? "cam-issue" : "mono"}"></span>
-        <span class="mono" data-cam-time="${cam.channel}">${state.liveWall ? "LIVE" : (cam.captured_at || "--:--")}</span>
-      </div>
-    `;
-    scrim.querySelector(".cam-name").textContent = cam.name;
-    scrim.querySelector(".cam-sub > span").textContent = issueTxt;
+  if (state.activeNvr === "all" && cam.nvr_name) {
+    const tag = document.createElement("span");
+    tag.className = "cam-nvr-tag";
+    tag.textContent = cam.nvr_name;
+    frame.appendChild(tag);
+  }
 
-    frame.appendChild(scrim);
-    card.appendChild(frame);
-    card.addEventListener("click", () => openCamModal(cam));
-    card.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        openCamModal(cam);
-      }
-    });
-    grid.appendChild(card);
+  const scrim = document.createElement("div");
+  scrim.className = "cam-scrim";
+  const issueTxt = (cam.issues && cam.issues[0]) || cam.ip || "—";
+  const badgeText = isLiveSection && state.liveRunning && cam.online !== false ? "LIVE" : statusLabel(cam.status);
+  const dotCls = isLiveSection && state.liveRunning && cam.online !== false ? "dot-live" : statusDotClass(cam.status);
+  scrim.innerHTML = `
+    <div class="cam-row">
+      <div class="cam-id-name">
+        <span class="cam-ch">CH ${String(cam.channel).padStart(2, "0")}</span>
+        <span class="cam-name"></span>
+      </div>
+      <span class="cam-status"><span class="dot ${dotCls}"></span>${badgeText}</span>
+    </div>
+    <div class="cam-sub">
+      <span class="${cam.issues?.length ? "cam-issue" : "mono"}"></span>
+      <span class="mono" data-live-time="${key}">${isLiveSection && state.liveRunning ? "LIVE" : (cam.captured_at || "--:--")}</span>
+    </div>
+  `;
+  scrim.querySelector(".cam-name").textContent = cam.name;
+  scrim.querySelector(".cam-sub > span").textContent = issueTxt;
+
+  frame.appendChild(scrim);
+  card.appendChild(frame);
+  card.addEventListener("click", () => openCamModal(cam, isLiveSection ? "live" : "current"));
+  card.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openCamModal(cam, isLiveSection ? "live" : "current");
+    }
+  });
+  return card;
+}
+
+function renderLiveGrid() {
+  const grid = $("liveGrid");
+  grid.className = `camera-grid cols-${state.cols}`;
+  const cams = (state.run?.cameras || []).filter((c) =>
+    state.liveFilter === "problems" ? c.status !== "ok" : true
+  );
+  if (!cams.length) {
+    grid.innerHTML = `<div class="muted mono" style="padding:28px 8px;">${
+      state.liveFilter === "problems" ? "Проблемных камер нет — все в сети." : "Камеры не найдены. Нажмите «+ Добавить NVR»."
+    }</div>`;
+    return;
+  }
+  grid.innerHTML = "";
+  for (const cam of cams) grid.appendChild(buildCameraCard(cam, true));
+}
+
+function renderSnapGrid() {
+  const grid = $("snapGrid");
+  grid.className = `camera-grid cols-${state.cols}`;
+  const cams = (state.run?.cameras || []).filter((c) =>
+    state.snapFilter === "problems" ? c.status !== "ok" : true
+  );
+  if (!cams.length) {
+    grid.innerHTML = `<div class="muted mono" style="padding:28px 8px;">${
+      state.snapFilter === "problems" ? "Проблемных снимков в этом срезе нет." : "Снимков в этой папке пока нет — нажмите «Снять все сейчас»."
+    }</div>`;
+    return;
+  }
+  grid.innerHTML = "";
+  for (const cam of cams) grid.appendChild(buildCameraCard(cam, false));
+}
+
+function clearLiveTimer() {
+  if (state.liveTimer) {
+    clearTimeout(state.liveTimer);
+    state.liveTimer = null;
   }
 }
 
+function scheduleLiveTick(delay = 900) {
+  clearLiveTimer();
+  if (state.section !== "live" || !state.liveRunning) return;
+  state.liveTimer = setTimeout(tickLiveWall, delay);
+}
+
+async function tickLiveWall() {
+  if (state.section !== "live" || !state.liveRunning) return;
+  const modalOpen = !$("camModal").classList.contains("hidden");
+  if (!modalOpen && !document.hidden) {
+    const imgs = Array.from(document.querySelectorAll("#liveGrid img[data-live-key]"));
+    const batchSize = 3;
+    for (let i = 0; i < imgs.length && state.section === "live" && state.liveRunning; i += batchSize) {
+      const batch = imgs.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(
+          (img) =>
+            new Promise((resolve) => {
+              const key = img.dataset.liveKey;
+              const nvrId = img.dataset.nvrId;
+              const ch = img.dataset.camCh;
+              const ip = img.dataset.camIp || "";
+              const name = img.dataset.camName || "";
+              const save = !state.liveSavedKeys.has(key);
+              if (save) state.liveSavedKeys.add(key);
+              const loader = new Image();
+              loader.onload = () => {
+                if (state.section === "live" && state.liveRunning) {
+                  img.src = loader.src;
+                  const tEl = document.querySelector(`[data-live-time="${key}"]`);
+                  if (tEl) tEl.textContent = new Date().toTimeString().slice(0, 8);
+                }
+                resolve();
+              };
+              loader.onerror = () => resolve();
+              loader.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${ch}?stream=${state.liveQuality}&save=${save ? 1 : 0}&ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name)}&t=${Date.now()}`;
+            })
+        )
+      );
+    }
+  }
+  scheduleLiveTick(850);
+}
+
 function updateModalContent(cam, slotLabel) {
+  $("modalNvrBadge").textContent = cam.nvr_name || cam.nvr_id || "NVR";
   $("modalCh").textContent = `CH ${String(cam.channel).padStart(2, "0")}`;
   $("modalTitle").textContent = cam.name;
   const img = $("modalImg");
@@ -207,166 +351,115 @@ function updateModalContent(cam, slotLabel) {
   }
   const m = cam.metrics || {};
   $("modalMeta").textContent =
-    `Срез: ${slotLabel} | Статус: ${statusLabel(cam.status)} | IP: ${cam.ip || "—"} | Метод: ${cam.method || "—"} | ` +
-    `Разрешение: ${m.width || 0}×${m.height || 0} | Luma: ${m.mean_luma ?? "—"} | Std: ${m.std_luma ?? "—"} | Frozen Δ: ${m.frozen_diff ?? "—"}`;
-  $("modalIssues").textContent = cam.issues?.length ? `Проблемы: ${cam.issues.join(" · ")}` : "Проблем не обнаружено.";
-}
-
-function stopLiveWall() {
-  state.liveWall = false;
-  if (state.liveWallTimer) {
-    clearTimeout(state.liveWallTimer);
-    state.liveWallTimer = null;
-  }
-  const btn = $("btnLiveWall");
-  if (btn) btn.classList.remove("is-active");
-}
-
-async function tickLiveWall() {
-  if (!state.liveWall) return;
-  const modalOpen = !$("camModal").classList.contains("hidden");
-  if (!modalOpen && !document.hidden) {
-    const imgs = Array.from(document.querySelectorAll("#cameraGrid img[data-cam-ch]"));
-    const batchSize = 3;
-    for (let i = 0; i < imgs.length && state.liveWall; i += batchSize) {
-      const batch = imgs.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(
-          (img) =>
-            new Promise((resolve) => {
-              const ch = Number(img.dataset.camCh);
-              const save = !state.liveWallSavedChannels.has(ch);
-              if (save) state.liveWallSavedChannels.add(ch);
-              const loader = new Image();
-              loader.onload = () => {
-                if (state.liveWall) {
-                  img.src = loader.src;
-                  const tEl = document.querySelector(`[data-cam-time="${ch}"]`);
-                  if (tEl) tEl.textContent = new Date().toTimeString().slice(0, 8);
-                }
-                resolve();
-              };
-              loader.onerror = () => resolve();
-              loader.src = `/api/live-frame/${ch}?stream=sub&save=${save ? 1 : 0}&t=${Date.now()}`;
-            })
-        )
-      );
-    }
-  }
-  if (state.liveWall) {
-    state.liveWallTimer = setTimeout(tickLiveWall, 900);
-  }
-}
-
-function toggleLiveWall() {
-  if (state.liveWall) {
-    stopLiveWall();
-    renderCameraGrid();
-    showToast("LIVE-режим остановлен — показаны сохранённые фото");
-    return;
-  }
-  state.liveWall = true;
-  state.liveWallSavedChannels.clear();
-  $("btnLiveWall").classList.add("is-active");
-  renderCameraGrid();
-  showToast("LIVE-режим включён — кадры обновляются, фото сохраняются в папку с сегодняшней датой");
-  state.liveWallTimer = setTimeout(tickLiveWall, 1000);
+    `Папка: ${slotLabel} | Статус: ${statusLabel(cam.status)} | IP: ${cam.ip || "—"} | Метод: ${cam.method || "—"} | ` +
+    `${m.width || 0}×${m.height || 0} | Яркость: ${m.mean_luma ?? "—"}`;
+  const issEl = $("modalIssues");
+  const hasIssues = Boolean(cam.issues?.length);
+  issEl.textContent = hasIssues ? `Проблема: ${cam.issues.join(" · ")}` : "Проблем не обнаружено.";
+  issEl.classList.toggle("is-info", !hasIssues);
 }
 
 function stopModalStream() {
   const img = $("modalImg");
-  if (state.modalSlot === "live" && img) {
-    img.src = "";
-  }
-  state.modalSlot = "current";
+  if (state.modalSlot === "live" && img) img.src = "";
   $("btnLiveQuality").classList.add("hidden");
 }
 
 function closeCamModal() {
   stopModalStream();
   $("camModal").classList.add("hidden");
+  if (state.section === "live" && state.liveRunning) scheduleLiveTick(300);
 }
 
-function openCamModal(cam) {
+function openCamModal(cam, startMode = "live") {
   stopModalStream();
   state.activeCam = cam;
-  const startInLive = state.liveWall && cam.online !== false;
+  $("customCamDetails").open = cam.status !== "ok" && (cam.issues || []).some((x) => x.includes("403") || x.includes("Custom"));
+  $("ovSnapUrl").value = "";
+  $("ovRtspUrl").value = "";
+  $("ovUser").value = "";
+  $("ovPass").value = "";
   $("camModal").classList.remove("hidden");
-  if (startInLive) {
-    switchModalSlot("live");
-  } else {
-    document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.mslot === "current");
-    });
-    updateModalContent(cam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
-  }
+  switchModalSlot(startMode === "live" && cam.online !== false ? "live" : "current");
 }
 
 async function switchModalSlot(mslot) {
   if (!state.activeCam) return;
-  if (state.modalSlot === "live" && mslot !== "live") {
-    $("modalImg").src = "";
-  }
+  if (state.modalSlot === "live" && mslot !== "live") $("modalImg").src = "";
   state.modalSlot = mslot;
   document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.mslot === mslot);
   });
   $("btnLiveQuality").classList.toggle("hidden", mslot !== "live");
+  $("btnLiveQuality").textContent = state.liveQuality === "main" ? "Поток: HD" : "Поток: SUB";
+
+  const cam = state.activeCam;
+  const nvrId = cam.nvr_id || state.activeNvr || "nvr-1";
 
   if (mslot === "live") {
-    const ch = state.activeCam.channel;
     const img = $("modalImg");
     img.style.display = "block";
-    img.src = `/api/live/${ch}?stream=${state.liveQuality}&fps=6&save_photo=1&t=${Date.now()}`;
-    $("modalCh").textContent = `CH ${String(ch).padStart(2, "0")}`;
-    $("modalTitle").textContent = state.activeCam.name;
-    $("modalMeta").textContent =
-      `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${state.activeCam.ip || "—"} | Контрольное фото сохранено в snapshots/YYYY-MM-DD/live/`;
-    $("modalIssues").textContent = "Идёт живой поток. Нажмите «Снять фото в архив» в любой момент для дополнительного кадра.";
+    img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=6&save_photo=1&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
+    $("modalNvrBadge").textContent = cam.nvr_name || nvrId;
+    $("modalCh").textContent = `CH ${String(cam.channel).padStart(2, "0")}`;
+    $("modalTitle").textContent = cam.name;
+    $("modalMeta").textContent = `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"} | Контрольное фото автоматически сохранено в папку даты (live)`;
+    const issEl = $("modalIssues");
+    issEl.textContent = "Идёт непрерывный живой поток. Нажмите «Сохранить фото в архив» для дополнительного кадра.";
+    issEl.classList.add("is-info");
     return;
   }
 
   if (mslot === "current") {
-    updateModalContent(state.activeCam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
+    updateModalContent(cam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
     return;
   }
+
+  const slotKey = mslot === "live_snap" ? "live" : mslot;
   if (!state.selectedDate) return;
-  const res = await api(`/api/run?date=${encodeURIComponent(state.selectedDate)}&slot=${encodeURIComponent(mslot)}`);
+  const res = await api(`/api/run?date=${encodeURIComponent(state.selectedDate)}&slot=${encodeURIComponent(slotKey)}&nvr=${encodeURIComponent(nvrId)}`);
   if (!res.ok || !res.run) {
-    showToast(`Слот ${mslot} за ${state.selectedDate} не найден`);
+    showToast(`Снимки «${slotKey}» за ${state.selectedDate} не найдены`);
     return;
   }
-  const match = (res.run.cameras || []).find((c) => c.channel === state.activeCam.channel);
+  const match = (res.run.cameras || []).find((c) => c.channel === cam.channel);
   if (!match) {
-    showToast(`Камера CH${state.activeCam.channel} отсутствует в ${mslot}`);
+    showToast(`Камера CH ${cam.channel} отсутствует в папке ${slotKey}`);
     return;
   }
-  updateModalContent(match, `${res.run.date} / ${mslot}`);
+  updateModalContent(match, `${res.run.date} / ${slotKey}`);
 }
 
 async function loadState(preserveSelection = false) {
-  const res = await api("/api/state");
+  const res = await api(`/api/state?nvr=${encodeURIComponent(state.activeNvr)}`);
   if (!res.ok) {
     showToast(res.error || "Ошибка загрузки состояния");
     return;
   }
   state.data = res;
+  state.activeNvr = res.active_nvr || "all";
   if (!preserveSelection || !state.run) {
     state.run = res.run;
     state.selectedDate = res.run?.date || res.dates?.[0]?.date || "";
-    state.selectedSlot = res.run?.slot || "morning";
+    state.selectedSlot = res.run?.slot || "evening";
   }
+  renderNvrTabs();
   renderDateSelect();
   document.querySelectorAll("[data-slot]").forEach((b) => {
     b.classList.toggle("active", b.dataset.slot === state.selectedSlot);
   });
   renderTopbar();
-  renderCameraGrid();
+  if (state.section === "live") {
+    renderLiveGrid();
+    scheduleLiveTick(400);
+  } else {
+    renderSnapGrid();
+  }
 }
 
 async function loadRun(dateStr, slotStr) {
   if (!dateStr) return;
-  const res = await api(`/api/run?date=${encodeURIComponent(dateStr)}&slot=${encodeURIComponent(slotStr)}`);
+  const res = await api(`/api/run?date=${encodeURIComponent(dateStr)}&slot=${encodeURIComponent(slotStr)}&nvr=${encodeURIComponent(state.activeNvr)}`);
   if (!res.ok) {
     showToast(res.error || `Нет снимков за ${dateStr} (${slotStr})`);
     return;
@@ -375,7 +468,7 @@ async function loadRun(dateStr, slotStr) {
   state.selectedDate = dateStr;
   state.selectedSlot = slotStr;
   renderTopbar();
-  renderCameraGrid();
+  renderSnapGrid();
 }
 
 function renderFormattedText(container, text) {
@@ -385,9 +478,7 @@ function renderFormattedText(container, text) {
     if (idx > 0) container.appendChild(document.createElement("br"));
     let last = 0;
     for (const m of line.matchAll(tokenRe)) {
-      if (m.index > last) {
-        container.appendChild(document.createTextNode(line.slice(last, m.index)));
-      }
+      if (m.index > last) container.appendChild(document.createTextNode(line.slice(last, m.index)));
       const tok = m[0];
       if (tok.startsWith("**") && tok.endsWith("**")) {
         const strong = document.createElement("strong");
@@ -401,9 +492,7 @@ function renderFormattedText(container, text) {
       }
       last = m.index + tok.length;
     }
-    if (last < line.length) {
-      container.appendChild(document.createTextNode(line.slice(last)));
-    }
+    if (last < line.length) container.appendChild(document.createTextNode(line.slice(last)));
   });
 }
 
@@ -424,11 +513,8 @@ function appendChatMessage(role, text, tools = []) {
   }
   const body = document.createElement("div");
   body.className = "msg-body";
-  if (role === "assistant") {
-    renderFormattedText(body, text);
-  } else {
-    body.textContent = text;
-  }
+  if (role === "assistant") renderFormattedText(body, text);
+  else body.textContent = text;
   el.appendChild(body);
   box.appendChild(el);
   box.scrollTop = box.scrollHeight;
@@ -438,6 +524,10 @@ function appendChatMessage(role, text, tools = []) {
 async function sendChat(text) {
   const msg = text.trim();
   if (!msg) return;
+  if (!state.aiOpen) {
+    state.aiOpen = true;
+    applyAiDrawerState();
+  }
   appendChatMessage("user", msg);
   $("chatInput").value = "";
   $("btnSendChat").disabled = true;
@@ -450,121 +540,224 @@ async function sendChat(text) {
   pending.remove();
   $("btnSendChat").disabled = false;
 
-  const reply = res.reply || res.error || "Нет ответа от модели.";
+  const reply = res.reply || res.error || "Нет ответа.";
   appendChatMessage("assistant", reply, res.tool_calls || []);
   state.chatHistory.push({ role: "user", content: msg }, { role: "assistant", content: reply });
-  if (state.chatHistory.length > 16) {
-    state.chatHistory = state.chatHistory.slice(-16);
+  if (state.chatHistory.length > 16) state.chatHistory = state.chatHistory.slice(-16);
+}
+
+/* Settings & Multi-NVR Management */
+function showNvrEditor(existing = null) {
+  $("nvrForm").classList.remove("hidden");
+  $("nvrFormMsg").textContent = "";
+  if (existing) {
+    $("nvrFormTitle").textContent = `Редактирование: ${existing.name}`;
+    $("nvrEditId").value = existing.id;
+    $("nvrName").value = existing.name || "";
+    $("nvrHost").value = existing.host || "";
+    $("nvrUser").value = existing.username || "admin";
+    $("nvrPass").value = existing.password_set ? "***" : "";
+    $("nvrPort").value = existing.port ?? 80;
+    $("nvrRtspPort").value = existing.rtsp_port ?? 554;
+    $("nvrStream").value = existing.snapshot_stream || "main";
+    $("nvrHttps").checked = !!existing.use_https;
+  } else {
+    const realCount = Array.isArray(state.configuredNvrs) ? state.configuredNvrs.length : 0;
+    const nextNum = realCount + 1;
+    $("nvrFormTitle").textContent = `Новый регистратор #${nextNum}`;
+    $("nvrEditId").value = "";
+    $("nvrName").value = `Регистратор ${nextNum}`;
+    $("nvrHost").value = "";
+    $("nvrUser").value = "admin";
+    $("nvrPass").value = "";
+    $("nvrPort").value = 80;
+    $("nvrRtspPort").value = 554;
+    $("nvrStream").value = "main";
+    $("nvrHttps").checked = false;
+  }
+  $("nvrHost").focus();
+}
+
+function renderSettingsNvrList(nvrs) {
+  const box = $("nvrListBox");
+  box.innerHTML = "";
+  if (!nvrs.length) {
+    box.innerHTML = `<div class="muted small-note">Пока нет ни одного регистратора. Нажмите «+ Добавить NVR».</div>`;
+    return;
+  }
+  for (const n of nvrs) {
+    const row = document.createElement("div");
+    row.className = "nvr-row-card";
+    row.innerHTML = `
+      <div class="nvr-row-info">
+        <span class="nvr-row-name"></span>
+        <span class="nvr-row-sub mono">${n.use_https ? "https" : "http"}://${n.host}:${n.port} · ${n.username}</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-xs btn-ghost" data-act="edit" type="button">Изм.</button>
+        <button class="btn btn-xs btn-ghost" data-act="ie" type="button">IE</button>
+        <button class="btn btn-xs btn-danger" data-act="del" type="button">Удалить</button>
+      </div>
+    `;
+    row.querySelector(".nvr-row-name").textContent = n.name;
+    row.querySelector('[data-act="edit"]').addEventListener("click", () => showNvrEditor(n));
+    row.querySelector('[data-act="ie"]').addEventListener("click", async () => {
+      const r = await api("/api/open-ie", { method: "POST", body: JSON.stringify({ nvr_id: n.id }) });
+      showToast(r.ok ? `Открыто в IE: ${r.url}` : r.error || "Ошибка IE");
+    });
+    row.querySelector('[data-act="del"]').addEventListener("click", async () => {
+      if (!confirm(`Удалить регистратор «${n.name}» (${n.host}) из списка?`)) return;
+      const r = await api("/api/nvrs/delete", { method: "POST", body: JSON.stringify({ id: n.id }) });
+      if (r.ok) {
+        showToast(`Регистратор «${n.name}» удалён`);
+        state.activeNvr = "all";
+        await loadState(false);
+        await openSettings(false);
+      }
+    });
+    box.appendChild(row);
   }
 }
 
-async function openSettings() {
+async function openSettings(openAddForm = false) {
   const res = await api("/api/config");
   if (!res.ok) {
     showToast(res.error || "Не удалось загрузить настройки");
     return;
   }
   const cfg = res.config;
-  $("cfgHost").value = cfg.nvr?.host || "";
-  $("cfgUser").value = cfg.nvr?.username || "admin";
-  $("cfgPort").value = cfg.nvr?.port ?? 80;
-  $("cfgRtspPort").value = cfg.nvr?.rtsp_port ?? 554;
-  $("cfgPass").value = cfg.nvr?.password_set ? "***" : "";
-  $("cfgStream").value = cfg.nvr?.snapshot_stream || "main";
-  $("cfgHttps").checked = !!cfg.nvr?.use_https;
+  state.configuredNvrs = cfg.nvrs || [];
+  renderSettingsNvrList(state.configuredNvrs);
+  if (openAddForm || !(cfg.nvrs || []).length) {
+    showNvrEditor(null);
+  } else {
+    $("nvrForm").classList.add("hidden");
+  }
+
   $("cfgMorning").value = cfg.schedule?.morning || "08:30";
   $("cfgEvening").value = cfg.schedule?.evening || "20:30";
 
-  const sel = $("cfgModel");
-  sel.innerHTML = "";
+  const prov = cfg.llm?.provider || "ollama";
+  $("cfgProvider").value = prov;
+  $("openaiFields").classList.toggle("hidden", prov !== "openai");
+  $("cfgApiBase").value = cfg.llm?.api_base || "";
+  $("cfgApiKey").value = cfg.llm?.api_key_set ? "***" : "";
+
+  const dl = $("cfgModelList");
+  dl.innerHTML = "";
   const models = state.data?.llm?.available_models || [];
   const curModel = cfg.llm?.model || "huihui_ai/qwen3-abliterated:8b";
-  const allModels = models.includes(curModel) ? models : [curModel, ...models];
-  for (const m of allModels) {
+  for (const m of (models.includes(curModel) ? models : [curModel, ...models])) {
     const opt = document.createElement("option");
     opt.value = m;
-    opt.textContent = m;
-    sel.appendChild(opt);
+    dl.appendChild(opt);
   }
-  sel.value = curModel;
+  $("cfgModel").value = curModel;
 
   const tasks = state.data?.schedule?.tasks || {};
-  const lines = Object.entries(tasks).map(([k, v]) => `${k}: ${v.installed ? `установлена (след: ${v.next_run || "-"})` : "не установлена"}`);
-  $("schedStatusBox").textContent = lines.join(" | ");
+  $("schedStatusBox").textContent = Object.entries(tasks)
+    .map(([k, v]) => `${k}: ${v.installed ? `активна (след: ${v.next_run || "-"})` : "не установлена"}`)
+    .join(" | ");
   $("settingsMsg").textContent = "";
   $("settingsDrawer").classList.remove("hidden");
 }
 
 function wireEvents() {
-  document.querySelectorAll("[data-close]").forEach((el) => {
-    el.addEventListener("click", () => {
-      if (el.dataset.close === "camModal") {
-        closeCamModal();
-      } else {
-        $(el.dataset.close).classList.add("hidden");
-      }
+  document.querySelectorAll("[data-section]").forEach((btn) => {
+    btn.addEventListener("click", () => switchSection(btn.dataset.section));
+  });
+
+  $("btnToggleAi").addEventListener("click", () => {
+    state.aiOpen = !state.aiOpen;
+    applyAiDrawerState();
+  });
+  $("btnCloseAi").addEventListener("click", () => {
+    state.aiOpen = false;
+    applyAiDrawerState();
+  });
+
+  $("btnLivePause").addEventListener("click", () => {
+    state.liveRunning = !state.liveRunning;
+    $("btnLivePause").classList.toggle("is-active", state.liveRunning);
+    $("btnLivePause").innerHTML = `<span class="dot dot-live"></span>${state.liveRunning ? "Пауза" : "Старт"}`;
+    $("liveStateText").textContent = state.liveRunning
+      ? "Живое обновление · фото сохраняются в папку даты"
+      : "Живой поток на паузе";
+    if (state.liveRunning) scheduleLiveTick(150);
+    else clearLiveTimer();
+  });
+
+  document.querySelectorAll("[data-liveq]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.liveQuality = btn.dataset.liveq;
+      document.querySelectorAll("[data-liveq]").forEach((b) => b.classList.toggle("active", b === btn));
+      $("btnLiveQuality").textContent = state.liveQuality.toUpperCase();
+      renderLiveGrid();
     });
   });
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("camModal").classList.contains("hidden")) {
-      closeCamModal();
-    }
-  });
-
-  $("btnLiveWall").addEventListener("click", toggleLiveWall);
-  $("btnLiveQuality").addEventListener("click", () => {
-    state.liveQuality = state.liveQuality === "sub" ? "main" : "sub";
-    $("btnLiveQuality").textContent = state.liveQuality.toUpperCase();
-    if (state.modalSlot === "live") switchModalSlot("live");
-  });
-
-  document.querySelectorAll("[data-filter]").forEach((btn) => {
+  document.querySelectorAll("[data-lfilter]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.filter = btn.dataset.filter;
-      document.querySelectorAll("[data-filter]").forEach((b) => b.classList.toggle("active", b === btn));
-      renderCameraGrid();
+      state.liveFilter = btn.dataset.lfilter;
+      document.querySelectorAll("[data-lfilter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderLiveGrid();
+    });
+  });
+
+  document.querySelectorAll("[data-sfilter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.snapFilter = btn.dataset.sfilter;
+      document.querySelectorAll("[data-sfilter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderSnapGrid();
     });
   });
 
   document.querySelectorAll("[data-cols]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.cols = Number(btn.dataset.cols) || 3;
-      document.querySelectorAll("[data-cols]").forEach((b) => b.classList.toggle("active", b === btn));
-      renderCameraGrid();
+      document.querySelectorAll("[data-cols]").forEach((b) => b.classList.toggle("active", Number(b.dataset.cols) === state.cols));
+      renderLiveGrid();
+      renderSnapGrid();
     });
   });
 
   document.querySelectorAll("[data-slot]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      stopLiveWall();
       document.querySelectorAll("[data-slot]").forEach((b) => b.classList.toggle("active", b === btn));
       loadRun($("dateSelect").value, btn.dataset.slot);
     });
   });
 
-  $("dateSelect").addEventListener("change", (e) => {
-    stopLiveWall();
-    loadRun(e.target.value, state.selectedSlot);
+  $("dateSelect").addEventListener("change", (e) => loadRun(e.target.value, state.selectedSlot));
+
+  document.querySelectorAll("[data-close]").forEach((el) => {
+    el.addEventListener("click", () => {
+      if (el.dataset.close === "camModal") closeCamModal();
+      else $(el.dataset.close).classList.add("hidden");
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("camModal").classList.contains("hidden")) closeCamModal();
   });
 
   document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchModalSlot(btn.dataset.mslot));
   });
 
-  document.querySelectorAll(".mobile-tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const target = tab.dataset.tab;
-      document.querySelectorAll(".mobile-tab").forEach((t) => t.classList.toggle("active", t === tab));
-      $("paneCameras").classList.toggle("active-pane", target === "cameras");
-      $("paneChat").classList.toggle("active-pane", target === "chat");
-    });
+  $("btnLiveQuality").addEventListener("click", () => {
+    state.liveQuality = state.liveQuality === "sub" ? "main" : "sub";
+    $("btnLiveQuality").textContent = state.liveQuality === "main" ? "Поток: HD" : "Поток: SUB";
+    if (state.modalSlot === "live") switchModalSlot("live");
   });
 
   $("btnCaptureAll").addEventListener("click", async () => {
     $("btnCaptureAll").disabled = true;
     showToast("Снимаю кадры со всех камер...");
-    const res = await api("/api/capture", { method: "POST", body: JSON.stringify({ slot: "manual" }) });
+    const res = await api("/api/capture", {
+      method: "POST",
+      body: JSON.stringify({ slot: "manual", nvr_id: state.activeNvr }),
+    });
     $("btnCaptureAll").disabled = false;
     if (!res.ok) {
       showToast(res.error || "Ошибка снимка");
@@ -574,60 +767,134 @@ function wireEvents() {
     await loadState(false);
   });
 
-  $("btnSettings").addEventListener("click", openSettings);
-  $("btnBannerSetup").addEventListener("click", openSettings);
+  $("btnSettings").addEventListener("click", () => openSettings(false));
+  $("btnAddNvrQuick").addEventListener("click", () => openSettings(true));
+  $("btnBannerAddNvr").addEventListener("click", () => openSettings(true));
+  $("btnNewNvrForm").addEventListener("click", () => showNvrEditor(null));
+  $("btnCancelNvr").addEventListener("click", () => $("nvrForm").classList.add("hidden"));
 
-  const openIeAction = async () => {
-    const res = await api("/api/open-ie", { method: "POST", body: "{}" });
+  $("btnOpenIe").addEventListener("click", async () => {
+    const res = await api("/api/open-ie", { method: "POST", body: JSON.stringify({ nvr_id: state.activeNvr }) });
     showToast(res.ok ? `Открыто в Internet Explorer: ${res.url}` : res.error || "Не удалось открыть IE");
-  };
-  $("btnOpenIe").addEventListener("click", openIeAction);
-  $("btnDrawerIe").addEventListener("click", openIeAction);
+  });
+
+  $("btnProbePorts").addEventListener("click", async () => {
+    const host = $("nvrHost").value.trim();
+    if (!host) {
+      $("nvrFormMsg").textContent = "Сначала введите IP регистратора.";
+      return;
+    }
+    $("nvrFormMsg").textContent = `Сканирую порты на ${host}...`;
+    const r = await api("/api/nvrs/probe", { method: "POST", body: JSON.stringify({ host }) });
+    const openP = Object.entries(r.ports || {}).filter(([, v]) => v).map(([k]) => k);
+    if (openP.length) {
+      $("nvrHttps").checked = !!r.recommended?.use_https;
+      $("nvrPort").value = r.recommended?.port ?? 80;
+      $("nvrFormMsg").textContent = `Открыты порты: ${openP.join(", ")} (подставлено ${r.recommended?.use_https ? "HTTPS" : "HTTP"}:${r.recommended?.port})`;
+    } else {
+      $("nvrFormMsg").textContent = "Стандартные порты (80/443/554/8000) не ответили — проверьте IP и сеть.";
+    }
+  });
+
+  $("nvrHttps").addEventListener("change", () => {
+    const p = Number($("nvrPort").value) || 80;
+    if ($("nvrHttps").checked && p === 80) $("nvrPort").value = 443;
+    if (!$("nvrHttps").checked && p === 443) $("nvrPort").value = 80;
+  });
+
+  $("nvrForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      id: $("nvrEditId").value.trim() || undefined,
+      name: $("nvrName").value.trim(),
+      host: $("nvrHost").value.trim(),
+      username: $("nvrUser").value.trim() || "admin",
+      password: $("nvrPass").value,
+      port: Number($("nvrPort").value) || 80,
+      rtsp_port: Number($("nvrRtspPort").value) || 554,
+      snapshot_stream: $("nvrStream").value,
+      use_https: $("nvrHttps").checked,
+      test_connection: true,
+    };
+    $("nvrFormMsg").textContent = "Сохраняю и проверяю подключение к NVR...";
+    const res = await api("/api/nvrs", { method: "POST", body: JSON.stringify(payload) });
+    if (!res.ok) {
+      $("nvrFormMsg").textContent = res.error || "Ошибка сохранения NVR";
+      return;
+    }
+    const t = res.test;
+    $("nvrFormMsg").textContent = t?.ok
+      ? `Подключено: ${t.device_name || t.model || "Hikvision NVR"} (каналов: ${t.channels_count ?? "?"})`
+      : `Сохранено, но NVR не ответил: ${t?.error || "проверьте IP/порт/пароль"}`;
+    state.activeNvr = res.nvr_id || "all";
+    await loadState(false);
+    renderSettingsNvrList(res.config?.nvrs || []);
+  });
+
+  $("btnSaveCamOverride").addEventListener("click", async () => {
+    if (!state.activeCam) return;
+    const res = await api("/api/channel-override", {
+      method: "POST",
+      body: JSON.stringify({
+        nvr_id: state.activeCam.nvr_id || state.activeNvr,
+        channel: state.activeCam.channel,
+        snapshot_url: $("ovSnapUrl").value.trim(),
+        rtsp_url: $("ovRtspUrl").value.trim(),
+        username: $("ovUser").value.trim(),
+        password: $("ovPass").value,
+      }),
+    });
+    showToast(res.ok ? `Источник для CH ${state.activeCam.channel} сохранён` : res.error || "Ошибка сохранения");
+  });
 
   $("btnRecaptureOne").addEventListener("click", async () => {
     if (!state.activeCam) return;
     const wasLive = state.modalSlot === "live";
     const res = await api("/api/capture", {
       method: "POST",
-      body: JSON.stringify({ channel: state.activeCam.channel, slot: "manual" }),
+      body: JSON.stringify({
+        nvr_id: state.activeCam.nvr_id || state.activeNvr,
+        channel: state.activeCam.channel,
+        slot: "manual",
+      }),
     });
     if (!res.ok) {
       showToast(res.error || "Ошибка сохранения фото");
       return;
     }
-    showToast(`Фото CH ${state.activeCam.channel} сохранено в папку ${res.date}/manual`);
+    showToast(`Фото CH ${state.activeCam.channel} сохранено в ${res.date}/manual`);
     await loadState(true);
     if (!wasLive) {
-      const updated = (state.run?.cameras || []).find((c) => c.channel === state.activeCam.channel);
-      if (updated) openCamModal(updated);
+      const updated = (state.run?.cameras || []).find(
+        (c) => c.channel === state.activeCam.channel && c.nvr_id === state.activeCam.nvr_id
+      );
+      if (updated) openCamModal(updated, "current");
     }
   });
 
   $("btnDiagCam").addEventListener("click", async () => {
     if (!state.activeCam) return;
-    const host = state.activeCam.ip || state.run?.host || "";
     const res = await api("/api/diagnose", {
       method: "POST",
-      body: JSON.stringify({ host, channel: state.activeCam.channel }),
+      body: JSON.stringify({
+        nvr_id: state.activeCam.nvr_id || state.activeNvr,
+        host: state.activeCam.ip || "",
+        channel: state.activeCam.channel,
+      }),
     });
     if (!res.ok && res.error) {
       showToast(res.error);
       return;
     }
-    const ports = Object.entries(res.ports || {})
-      .map(([p, v]) => `${p}:${v.open ? "OPEN" : "CLOSED"}`)
-      .join(" ");
+    const ports = Object.entries(res.ports || {}).map(([p, v]) => `${p}:${v.open ? "OPEN" : "CLOSED"}`).join(" ");
     showToast(`Ping: ${res.ping_ok ? "OK" : "FAIL"} | ${ports}`);
   });
 
   $("btnAskAboutCam").addEventListener("click", () => {
     if (!state.activeCam) return;
-    const ch = state.activeCam.channel;
-    const name = state.activeCam.name;
-    $("camModal").classList.add("hidden");
-    const chatTab = document.querySelector('.mobile-tab[data-tab="chat"]');
-    if (chatTab && getComputedStyle($("paneChat")).display === "none") chatTab.click();
-    sendChat(`Проверь камеру CH ${ch} (${name}): что с ней сейчас и как устранить проблему, если она есть?`);
+    const { channel, name, nvr_name } = state.activeCam;
+    closeCamModal();
+    sendChat(`Проверь камеру CH ${channel} (${name}, ${nvr_name || "NVR"}): что с ней сейчас и как устранить проблему?`);
   });
 
   document.querySelectorAll(".chip").forEach((chip) => {
@@ -645,40 +912,26 @@ function wireEvents() {
     }
   });
 
+  $("cfgProvider").addEventListener("change", () => {
+    $("openaiFields").classList.toggle("hidden", $("cfgProvider").value !== "openai");
+  });
+
   $("settingsForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const payload = {
-      nvr: {
-        host: $("cfgHost").value.trim(),
-        username: $("cfgUser").value.trim() || "admin",
-        port: Number($("cfgPort").value) || 80,
-        rtsp_port: Number($("cfgRtspPort").value) || 554,
-        password: $("cfgPass").value,
-        snapshot_stream: $("cfgStream").value,
-        use_https: $("cfgHttps").checked,
-      },
-      schedule: {
-        morning: $("cfgMorning").value || "08:30",
-        evening: $("cfgEvening").value || "20:30",
-      },
-      llm: {
-        model: $("cfgModel").value,
-      },
-      test_connection: true,
-    };
-    $("settingsMsg").textContent = "Сохраняю и проверяю подключение...";
-    const res = await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
-    if (!res.ok) {
-      $("settingsMsg").textContent = res.error || "Ошибка сохранения";
-      return;
-    }
-    const t = res.test;
-    $("settingsMsg").textContent = t
-      ? t.ok
-        ? `Подключено: ${t.device_name || t.model || "Hikvision NVR"}`
-        : `Сохранено, но NVR не отвечает: ${t.error}`
-      : "Настройки сохранены.";
-    await loadState(false);
+    const res = await api("/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        schedule: { morning: $("cfgMorning").value || "08:30", evening: $("cfgEvening").value || "20:30" },
+        llm: {
+          provider: $("cfgProvider").value,
+          model: $("cfgModel").value.trim() || "huihui_ai/qwen3-abliterated:8b",
+          api_base: $("cfgApiBase").value.trim(),
+          api_key: $("cfgApiKey").value,
+        },
+      }),
+    });
+    $("settingsMsg").textContent = res.ok ? "Общие настройки сохранены." : res.error || "Ошибка сохранения";
+    await loadState(true);
   });
 
   $("btnInstallSched").addEventListener("click", async () => {
@@ -692,14 +945,14 @@ function wireEvents() {
     });
     showToast(res.ok ? "Задачи Планировщика Windows установлены" : res.error || "Ошибка планировщика");
     await loadState(true);
-    openSettings();
+    openSettings(false);
   });
 
   $("btnRemoveSched").addEventListener("click", async () => {
     const res = await api("/api/schedule", { method: "POST", body: JSON.stringify({ action: "remove" }) });
     showToast(res.ok ? "Задачи Планировщика удалены" : "Ошибка удаления задач");
     await loadState(true);
-    openSettings();
+    openSettings(false);
   });
 
   $("btnTestToast").addEventListener("click", async () => {
@@ -709,6 +962,7 @@ function wireEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  applyAiDrawerState();
   wireEvents();
   loadState(false);
 });

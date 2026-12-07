@@ -6,7 +6,7 @@ import random
 from PIL import Image, ImageDraw
 
 from hikagent.capture import list_archive_dates, load_run, run_capture, save_live_frame_photo
-from hikagent.config import DEFAULT_CONFIG, load_config, mask_config, save_config
+from hikagent.config import DEFAULT_CONFIG, get_nvrs, load_config, mask_config, save_config
 
 
 def _jpeg_bytes() -> bytes:
@@ -37,37 +37,61 @@ class _FakeHikvision:
             ],
         }
 
-    def capture_snapshot(self, channel, stream_id, out_path: Path, timeout=10):
+    def capture_snapshot(self, channel, stream_id, out_path: Path, timeout=10, camera_ip=""):
         out_path.write_bytes(_jpeg_bytes())
         return {"ok": True, "method": "isapi", "bytes": out_path.stat().st_size, "error": None}
 
 
-def test_mask_config_hides_password(tmp_path: Path) -> None:
+def test_mask_config_hides_multi_nvr_passwords_and_api_key(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"
     cfg = load_config(cfg_path)
-    cfg["nvr"]["host"] = "192.168.1.64"
-    cfg["nvr"]["password"] = "TopSecret42"
+    cfg["nvrs"] = [
+        {"id": "nvr-office", "name": "Офис", "host": "192.168.1.64", "password": "TopSecret42", "username": "admin"},
+        {"id": "nvr-wh", "name": "Склад", "host": "192.168.1.65", "password": "SecondSecret99", "username": "admin"},
+    ]
+    cfg["llm"]["api_key"] = "sk-super-secret-token"
     save_config(cfg, cfg_path)
 
     loaded = load_config(cfg_path)
+    assert len(get_nvrs(loaded)) == 2
     masked = mask_config(loaded)
-    assert masked["nvr"]["password"] == "***"
-    assert masked["nvr"]["password_set"] is True
-    assert "TopSecret42" not in json.dumps(masked)
+    assert masked["nvrs"][0]["password"] == "***"
+    assert masked["nvrs"][0]["password_set"] is True
+    assert masked["nvrs"][1]["password"] == "***"
+    assert masked["nvrs"][1]["password_set"] is True
+    assert masked["llm"]["api_key"] == "***"
+    assert masked["llm"]["api_key_set"] is True
+    dumped = json.dumps(masked)
+    assert "TopSecret42" not in dumped
+    assert "SecondSecret99" not in dumped
+    assert "sk-super-secret-token" not in dumped
 
 
-def test_run_capture_creates_dated_folder_and_reports(tmp_path: Path) -> None:
+def test_legacy_single_nvr_auto_migration(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "legacy_config.json"
+    cfg_path.write_text(
+        json.dumps({"nvr": {"host": "192.168.1.77", "port": 80, "username": "admin", "password": "OldPassword"}}),
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path)
+    nvrs = get_nvrs(loaded)
+    assert len(nvrs) == 1
+    assert nvrs[0]["host"] == "192.168.1.77"
+    assert nvrs[0]["password"] == "OldPassword"
+
+
+def test_run_capture_creates_multi_nvr_dated_folder_and_live_photos(tmp_path: Path) -> None:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    cfg["nvr"]["host"] = "192.168.1.64"
-    cfg["nvr"]["password"] = "secret"
+    cfg["nvrs"] = [{"id": "office", "name": "Офис", "host": "192.168.1.64", "password": "secret", "username": "admin"}]
     cfg["storage"]["snapshots_dir"] = str(tmp_path / "snaps")
     cfg["notifications"]["windows_toast"] = False
 
     rep = run_capture(cfg, slot="morning", notify=False, client=_FakeHikvision())
     assert rep["ok"] is True
+    assert rep["nvr_id"] == "office"
     assert rep["summary"] == {"total": 2, "ok": 1, "warning": 0, "offline": 1}
 
-    run_dir = tmp_path / "snaps" / rep["date"] / "morning"
+    run_dir = tmp_path / "snaps" / rep["date"] / "office" / "morning"
     assert (run_dir / "report.json").exists()
     assert (run_dir / "report.md").exists()
     assert (run_dir / "ch01_Gate.jpg").exists()
@@ -75,10 +99,14 @@ def test_run_capture_creates_dated_folder_and_reports(tmp_path: Path) -> None:
     dates = list_archive_dates(tmp_path / "snaps")
     assert len(dates) == 1
     assert dates[0]["date"] == rep["date"]
-    assert load_run(tmp_path / "snaps", rep["date"], "morning")["summary"]["ok"] == 1
+    assert load_run(tmp_path / "snaps", rep["date"], "morning", nvr_id="office")["summary"]["ok"] == 1
+    assert load_run(tmp_path / "snaps", rep["date"], "morning", nvr_id="all")["summary"]["ok"] == 1
 
-    live_res = save_live_frame_photo(cfg, 1, _jpeg_bytes())
+    live_res = save_live_frame_photo(cfg, 1, _jpeg_bytes(), nvr_id="office", camera_name="Gate")
     assert live_res["ok"] is True
     assert Path(live_res["path"]).exists()
     assert live_res["slot"] == "live"
-    assert (run_dir / "ch01_Gate.jpg").exists()
+    live_rep = load_run(tmp_path / "snaps", rep["date"], "live", nvr_id="office")
+    assert live_rep is not None
+    assert live_rep["summary"]["total"] == 1
+    assert live_rep["cameras"][0]["name"] == "Gate"

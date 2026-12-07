@@ -1,4 +1,4 @@
-"""Dated snapshot capture runner, archive index & Windows problem alerting."""
+"""Multi-NVR dated snapshot archiver, live photo saver, and Windows problem alerting."""
 
 from __future__ import annotations
 
@@ -6,16 +6,19 @@ import datetime as dt
 import json
 import re
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
 from .analyzer import analyze_image
-from .config import is_nvr_configured, resolve_snapshots_dir
+from .config import cfg_for_nvr, get_nvr_by_id, get_nvrs, is_nvr_configured, resolve_snapshots_dir
 from .hikvision import HikvisionClient
 from .notifier import send_windows_toast
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SAFE_NAME_RE = re.compile(r"[^\w\-]+", re.UNICODE)
+VALID_SLOTS = ("morning", "evening", "manual", "live")
+_LIVE_REPORT_LOCK = threading.Lock()
 
 
 def infer_slot(now: dt.datetime | None = None) -> str:
@@ -28,7 +31,12 @@ def _safe_slug(name: str) -> str:
     return slug[:36] or "cam"
 
 
-def find_previous_snapshot(snapshots_dir: Path, channel: int, exclude_dir: Path | None = None) -> Path | None:
+def find_previous_snapshot(
+    snapshots_dir: Path,
+    channel: int,
+    nvr_id: str | None = None,
+    exclude_dir: Path | None = None,
+) -> Path | None:
     prefix = f"ch{channel:02d}_"
     candidates: list[tuple[float, Path]] = []
     if not snapshots_dir.exists():
@@ -36,13 +44,15 @@ def find_previous_snapshot(snapshots_dir: Path, channel: int, exclude_dir: Path 
     for date_dir in snapshots_dir.iterdir():
         if not date_dir.is_dir() or not _DATE_RE.match(date_dir.name):
             continue
-        for slot_dir in date_dir.iterdir():
-            if not slot_dir.is_dir():
-                continue
-            if exclude_dir is not None and slot_dir.resolve() == exclude_dir.resolve():
-                continue
-            for fp in slot_dir.glob(f"{prefix}*.jpg"):
-                candidates.append((fp.stat().st_mtime, fp))
+        search_roots = [date_dir / nvr_id] if (nvr_id and (date_dir / nvr_id).is_dir()) else [date_dir]
+        for root in search_roots:
+            for slot_dir in root.iterdir():
+                if not slot_dir.is_dir():
+                    continue
+                if exclude_dir is not None and slot_dir.resolve() == exclude_dir.resolve():
+                    continue
+                for fp in slot_dir.glob(f"{prefix}*.jpg"):
+                    candidates.append((fp.stat().st_mtime, fp))
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -74,8 +84,8 @@ def _render_report_md(report: dict[str, Any]) -> str:
         f"# Hikvision Snapshot Report — {report['date']} ({report['slot']})",
         "",
         f"- Время прогона: `{report['timestamp']}`",
-        f"- Регистратор: `{nvr.get('device_name') or nvr.get('model') or report.get('host', '-')}` ({report.get('host', '-')})",
-        f"- Итог камер: **OK {summ.get('ok', 0)}** / **Предупреждения {summ.get('warning', 0)}** / **Оффлайн {summ.get('offline', 0)}** (всего {summ.get('total', 0)})",
+        f"- Регистратор: `{report.get('nvr_name') or nvr.get('device_name') or report.get('host', '-')}` ({report.get('host', '-')})",
+        f"- Итог камер: **OK {summ.get('ok', 0)}** / **Внимание {summ.get('warning', 0)}** / **Оффлайн {summ.get('offline', 0)}** (всего {summ.get('total', 0)})",
     ]
     disks = report.get("hdd", [])
     if disks:
@@ -90,28 +100,22 @@ def _render_report_md(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_capture(
+def _run_capture_single(
     cfg: dict[str, Any],
-    slot: str | None = None,
+    nvr: dict[str, Any],
+    date_str: str,
+    chosen_slot: str,
     channels_filter: list[int] | None = None,
-    notify: bool = True,
     client: HikvisionClient | None = None,
 ) -> dict[str, Any]:
-    """Capture snapshots for all (or selected) NVR channels into dated folder and analyze health."""
-    if not is_nvr_configured(cfg) and client is None:
-        return {
-            "ok": False,
-            "error": "NVR не настроен. Выполните hik-agent setup или укажите IP/логин/пароль в Настройках дэшборда.",
-        }
-
     now = dt.datetime.now()
-    date_str = now.strftime("%Y-%m-%d")
-    chosen_slot = slot or infer_slot(now)
+    nvr_id = nvr["id"]
+    nvr_name = nvr["name"]
     snapshots_dir = resolve_snapshots_dir(cfg)
-    run_dir = snapshots_dir / date_str / chosen_slot
+    run_dir = snapshots_dir / date_str / nvr_id / chosen_slot
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    hv = client or HikvisionClient(cfg)
+    hv = client or HikvisionClient(cfg_for_nvr(cfg, nvr))
     dev_info = hv.get_device_info()
     hdd_res = hv.get_hdd_status()
     ch_res = hv.list_channels()
@@ -121,10 +125,12 @@ def run_capture(
         report = {
             "ok": False,
             "demo_mode": False,
+            "nvr_id": nvr_id,
+            "nvr_name": nvr_name,
             "date": date_str,
             "slot": chosen_slot,
             "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "host": cfg.get("nvr", {}).get("host", ""),
+            "host": nvr.get("host", ""),
             "error": err_msg,
             "nvr_info": dev_info,
             "hdd": hdd_res.get("disks", []),
@@ -133,9 +139,6 @@ def run_capture(
         }
         (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         (run_dir / "report.md").write_text(_render_report_md(report), encoding="utf-8")
-        (snapshots_dir / "latest_status.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        if notify and cfg.get("notifications", {}).get("windows_toast", True):
-            send_windows_toast("Hikvision NVR недоступен", err_msg[:180])
         return report
 
     channels = ch_res.get("channels", [])
@@ -143,7 +146,6 @@ def run_capture(
         wanted = set(channels_filter)
         channels = [c for c in channels if c["channel"] in wanted]
 
-    # Load existing report if filtering single channel so other cameras in this slot stay intact
     existing_by_ch: dict[int, dict[str, Any]] = {}
     report_path = run_dir / "report.json"
     if channels_filter and report_path.exists():
@@ -162,12 +164,14 @@ def run_capture(
         ch_name = ch.get("name") or f"Камера {ch_num:02d}"
         fname = f"ch{ch_num:02d}_{_safe_slug(ch_name)}.jpg"
         out_jpg = run_dir / fname
-        rel_url = f"/snapshots/{date_str}/{chosen_slot}/{fname}"
+        rel_url = f"/snapshots/{date_str}/{nvr_id}/{chosen_slot}/{fname}"
         cap_time = dt.datetime.now().strftime("%H:%M:%S")
 
         if not ch.get("online", True):
             captured_items.append(
                 {
+                    "nvr_id": nvr_id,
+                    "nvr_name": nvr_name,
                     "channel": ch_num,
                     "stream_id": ch.get("stream_id", ch_num * 100 + 1),
                     "name": ch_name,
@@ -184,11 +188,16 @@ def run_capture(
             )
             continue
 
-        prev_jpg = find_previous_snapshot(snapshots_dir, ch_num, exclude_dir=run_dir)
-        snap_res = hv.capture_snapshot(ch_num, ch.get("stream_id"), out_jpg)
+        prev_jpg = find_previous_snapshot(snapshots_dir, ch_num, nvr_id=nvr_id, exclude_dir=run_dir)
+        try:
+            snap_res = hv.capture_snapshot(ch_num, ch.get("stream_id"), out_jpg, camera_ip=ch.get("ip", ""))
+        except TypeError:
+            snap_res = hv.capture_snapshot(ch_num, ch.get("stream_id"), out_jpg)
         if not snap_res.get("ok"):
             captured_items.append(
                 {
+                    "nvr_id": nvr_id,
+                    "nvr_name": nvr_name,
                     "channel": ch_num,
                     "stream_id": ch.get("stream_id", ch_num * 100 + 1),
                     "name": ch_name,
@@ -208,6 +217,8 @@ def run_capture(
         analysis = analyze_image(out_jpg, prev_image_path=prev_jpg, thresholds=thresholds)
         captured_items.append(
             {
+                "nvr_id": nvr_id,
+                "nvr_name": nvr_name,
                 "channel": ch_num,
                 "stream_id": ch.get("stream_id", ch_num * 100 + 1),
                 "name": ch_name,
@@ -237,19 +248,18 @@ def run_capture(
     warn_count = sum(1 for c in all_cams if c["status"] == "warning")
     off_count = sum(1 for c in all_cams if c["status"] in ("offline", "error"))
 
-    disks = hdd_res.get("disks", [])
-    bad_disks = [d for d in disks if not d.get("healthy", True)]
-
     report = {
         "ok": True,
         "demo_mode": False,
+        "nvr_id": nvr_id,
+        "nvr_name": nvr_name,
         "date": date_str,
         "slot": chosen_slot,
         "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
-        "host": cfg.get("nvr", {}).get("host", ""),
+        "host": nvr.get("host", ""),
         "error": None,
         "nvr_info": dev_info,
-        "hdd": disks,
+        "hdd": hdd_res.get("disks", []),
         "cameras": all_cams,
         "summary": {
             "total": len(all_cams),
@@ -258,88 +268,341 @@ def run_capture(
             "offline": off_count,
         },
     }
-
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     (run_dir / "report.md").write_text(_render_report_md(report), encoding="utf-8")
-    (snapshots_dir / "latest_status.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
+def run_capture(
+    cfg: dict[str, Any],
+    slot: str | None = None,
+    channels_filter: list[int] | None = None,
+    notify: bool = True,
+    client: HikvisionClient | None = None,
+    nvr_id: str | None = None,
+) -> dict[str, Any]:
+    """Capture snapshots for one or all configured NVRs into YYYY-MM-DD/<nvr_id>/<slot>/."""
+    nvrs = get_nvrs(cfg)
+    if not is_nvr_configured(cfg) and client is None:
+        return {
+            "ok": False,
+            "error": "Регистраторы не настроены. Нажмите «+ Добавить NVR» в интерфейсе или выполните setup.",
+        }
+
+    if nvr_id:
+        target = get_nvr_by_id(cfg, nvr_id)
+        if not target:
+            return {"ok": False, "error": f"Регистратор '{nvr_id}' не найден."}
+        targets = [target]
+    else:
+        targets = [n for n in nvrs if str(n.get("host") or "").strip()]
+        if not targets and client is not None:
+            targets = [{"id": "nvr-1", "name": "Регистратор 1", "host": cfg.get("nvr", {}).get("host", "127.0.0.1")}]
+
+    now = dt.datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    chosen_slot = slot or infer_slot(now)
+    snapshots_dir = resolve_snapshots_dir(cfg)
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+    per_nvr_reports: dict[str, dict[str, Any]] = {}
+    latest_multi_path = snapshots_dir / "latest_multi.json"
+    if latest_multi_path.exists():
+        try:
+            old = json.loads(latest_multi_path.read_text(encoding="utf-8"))
+            if isinstance(old, dict):
+                per_nvr_reports = old
+        except Exception:
+            pass
+
+    alert_lines: list[str] = []
+    any_ok = False
+    primary_rep: dict[str, Any] = {}
+
+    for idx, nvr in enumerate(targets):
+        rep = _run_capture_single(
+            cfg,
+            nvr,
+            date_str=date_str,
+            chosen_slot=chosen_slot,
+            channels_filter=channels_filter if (nvr_id or idx == 0) else None,
+            client=client if idx == 0 else None,
+        )
+        per_nvr_reports[nvr["id"]] = rep
+        if idx == 0:
+            primary_rep = rep
+        if rep.get("ok"):
+            any_ok = True
+            cams = rep.get("cameras", [])
+            probs = [c for c in cams if c["status"] != "ok"]
+            bad_hdd = [d for d in rep.get("hdd", []) if not d.get("healthy", True)]
+            if probs:
+                names = ", ".join(f"CH{c['channel']:02d}" for c in probs[:4])
+                if len(probs) > 4:
+                    names += f" (+{len(probs) - 4})"
+                alert_lines.append(f"{nvr['name']}: проблемы {len(probs)}/{len(cams)} ({names})")
+            if bad_hdd:
+                alert_lines.append(f"{nvr['name']}: ошибка HDD ({', '.join(d['name'] for d in bad_hdd)})")
+        else:
+            alert_lines.append(f"{nvr['name']} недоступен: {str(rep.get('error') or '')[:90]}")
+
+    latest_multi_path.write_text(json.dumps(per_nvr_reports, ensure_ascii=False, indent=2), encoding="utf-8")
+    if primary_rep:
+        (snapshots_dir / "latest_status.json").write_text(json.dumps(primary_rep, ensure_ascii=False, indent=2), encoding="utf-8")
 
     keep_days = int(cfg.get("storage", {}).get("keep_days") or 60)
     prune_old_snapshots(snapshots_dir, keep_days)
 
     if notify and cfg.get("notifications", {}).get("windows_toast", True):
-        problems = [c for c in all_cams if c["status"] != "ok"]
-        if problems or bad_disks:
-            bad_names = ", ".join(f"CH{c['channel']:02d}" for c in problems[:5])
-            if len(problems) > 5:
-                bad_names += f" (+{len(problems) - 5})"
-            parts = []
-            if problems:
-                parts.append(f"Проблемы ({len(problems)}/{len(all_cams)}): {bad_names}")
-            if bad_disks:
-                parts.append("Ошибка HDD: " + ", ".join(d["name"] for d in bad_disks))
-            send_windows_toast("Hikvision: обнаружены проблемы", " | ".join(parts))
+        if alert_lines:
+            send_windows_toast("Hikvision: обнаружены проблемы", " | ".join(alert_lines)[:220])
         elif cfg.get("notifications", {}).get("notify_on_ok", False):
-            send_windows_toast("Hikvision: снимок выполнен", f"Все {ok_count} камер в норме ({date_str} {chosen_slot})")
+            tot_ok = sum(r.get("summary", {}).get("ok", 0) for r in per_nvr_reports.values() if r.get("nvr_id") in {t["id"] for t in targets})
+            send_windows_toast("Hikvision: снимки выполнены", f"Все {tot_ok} камер в норме ({date_str} {chosen_slot})")
 
-    return report
+    if len(targets) == 1:
+        return primary_rep
+
+    # Combined summary when capturing all NVRs
+    all_cams: list[dict[str, Any]] = []
+    all_hdd: list[dict[str, Any]] = []
+    for t in targets:
+        r = per_nvr_reports[t["id"]]
+        all_cams.extend(r.get("cameras", []))
+        all_hdd.extend(r.get("hdd", []))
+    return {
+        "ok": any_ok,
+        "demo_mode": False,
+        "nvr_id": "all",
+        "nvr_name": f"Все регистраторы ({len(targets)})",
+        "date": date_str,
+        "slot": chosen_slot,
+        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "host": ", ".join(t["host"] for t in targets),
+        "error": None if any_ok else (primary_rep.get("error") or "Регистраторы недоступны"),
+        "hdd": all_hdd,
+        "cameras": all_cams,
+        "per_nvr": {t["id"]: per_nvr_reports[t["id"]] for t in targets},
+        "summary": {
+            "total": len(all_cams),
+            "ok": sum(1 for c in all_cams if c["status"] == "ok"),
+            "warning": sum(1 for c in all_cams if c["status"] == "warning"),
+            "offline": sum(1 for c in all_cams if c["status"] in ("offline", "error")),
+        },
+    }
 
 
-def list_archive_dates(snapshots_dir: Path) -> list[dict[str, Any]]:
+def save_live_frame_photo(
+    cfg: dict[str, Any],
+    channel: int,
+    frame_bytes: bytes,
+    nvr_id: str | None = None,
+    camera_name: str = "",
+) -> dict[str, Any]:
+    """Save a live-viewed JPEG frame into snapshots/YYYY-MM-DD/<nvr_id>/live/ and update its live report."""
+    nvr = get_nvr_by_id(cfg, nvr_id)
+    nid = nvr["id"] if nvr else (nvr_id or "nvr-1")
+    nname = nvr["name"] if nvr else nid
+    now = dt.datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    ts_compact = now.strftime("%H%M%S")
+    snap_dir = resolve_snapshots_dir(cfg)
+    live_dir = snap_dir / date_str / nid / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    ch_num = int(channel)
+    fname = f"ch{ch_num:02d}_{ts_compact}.jpg"
+    out_path = live_dir / fname
+    out_path.write_bytes(frame_bytes)
+    rel_url = f"/snapshots/{date_str}/{nid}/live/{fname}"
+
+    # Also maintain live/report.json so live photos show up cleanly in the Snapshots section under 'Live-фото'
+    rep_path = live_dir / "report.json"
+    analysis = analyze_image(out_path, thresholds=cfg.get("analysis", {}))
+    with _LIVE_REPORT_LOCK:
+        rep: dict[str, Any] = {
+            "ok": True,
+            "demo_mode": False,
+            "nvr_id": nid,
+            "nvr_name": nname,
+            "date": date_str,
+            "slot": "live",
+            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "host": nvr.get("host", "") if nvr else "",
+            "error": None,
+            "hdd": [],
+            "cameras": [],
+            "summary": {"total": 0, "ok": 0, "warning": 0, "offline": 0},
+        }
+        if rep_path.exists():
+            try:
+                rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        by_ch = {int(c["channel"]): c for c in rep.get("cameras", [])}
+        by_ch[ch_num] = {
+            "nvr_id": nid,
+            "nvr_name": nname,
+            "channel": ch_num,
+            "stream_id": ch_num * 100 + 2,
+            "name": camera_name or by_ch.get(ch_num, {}).get("name") or f"Канал {ch_num:02d}",
+            "ip": by_ch.get(ch_num, {}).get("ip", ""),
+            "online": True,
+            "status": analysis["status"],
+            "issues": analysis["issues"],
+            "method": "live",
+            "image_url": rel_url,
+            "image_path": str(out_path),
+            "captured_at": now.strftime("%H:%M:%S"),
+            "metrics": {
+                "width": analysis["width"],
+                "height": analysis["height"],
+                "mean_luma": analysis["mean_luma"],
+                "std_luma": analysis["std_luma"],
+                "frozen_diff": analysis["frozen_diff"],
+            },
+        }
+        cams = [by_ch[k] for k in sorted(by_ch)]
+        rep["timestamp"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        rep["cameras"] = cams
+        rep["summary"] = {
+            "total": len(cams),
+            "ok": sum(1 for c in cams if c["status"] == "ok"),
+            "warning": sum(1 for c in cams if c["status"] == "warning"),
+            "offline": sum(1 for c in cams if c["status"] in ("offline", "error")),
+        }
+        rep_path.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {
+        "ok": True,
+        "nvr_id": nid,
+        "date": date_str,
+        "slot": "live",
+        "path": str(out_path),
+        "url": rel_url,
+        "bytes": len(frame_bytes),
+    }
+
+
+def _collect_slots_in_dir(base_dir: Path) -> dict[str, dict[str, Any]]:
+    slots: dict[str, dict[str, Any]] = {}
+    for slot_name in VALID_SLOTS:
+        sp = base_dir / slot_name
+        rep_file = sp / "report.json"
+        if sp.is_dir() and rep_file.exists():
+            try:
+                rep = json.loads(rep_file.read_text(encoding="utf-8"))
+                summ = rep.get("summary", {})
+                slots[slot_name] = {
+                    "total": int(summ.get("total", 0)),
+                    "ok": int(summ.get("ok", 0)),
+                    "problems": int(summ.get("warning", 0)) + int(summ.get("offline", 0)),
+                    "timestamp": rep.get("timestamp", ""),
+                }
+            except Exception:
+                slots[slot_name] = {"total": 0, "ok": 0, "problems": 0, "timestamp": ""}
+    return slots
+
+
+def list_archive_dates(snapshots_dir: Path, nvr_id: str | None = None) -> list[dict[str, Any]]:
     if not snapshots_dir.exists():
         return []
     entries: list[dict[str, Any]] = []
     for d in sorted(snapshots_dir.iterdir(), key=lambda p: p.name, reverse=True):
         if not d.is_dir() or not _DATE_RE.match(d.name):
             continue
-        slots: dict[str, Any] = {}
-        for slot_name in ("morning", "evening", "manual"):
-            sp = d / slot_name
-            rep_file = sp / "report.json"
-            if sp.is_dir() and rep_file.exists():
-                try:
-                    rep = json.loads(rep_file.read_text(encoding="utf-8"))
-                    summ = rep.get("summary", {})
-                    slots[slot_name] = {
-                        "total": summ.get("total", 0),
-                        "ok": summ.get("ok", 0),
-                        "problems": int(summ.get("warning", 0)) + int(summ.get("offline", 0)),
-                        "timestamp": rep.get("timestamp", ""),
-                    }
-                except Exception:
-                    slots[slot_name] = {"total": 0, "ok": 0, "problems": 0, "timestamp": ""}
-        if slots:
-            entries.append({"date": d.name, "slots": slots})
+        merged_slots: dict[str, dict[str, Any]] = {}
+        if nvr_id and nvr_id != "all":
+            if (d / nvr_id).is_dir():
+                merged_slots = _collect_slots_in_dir(d / nvr_id)
+            else:
+                # Backward compatibility with flat YYYY-MM-DD/<slot>
+                merged_slots = _collect_slots_in_dir(d)
+        else:
+            # Combine across all NVR subdirs + flat legacy layout
+            sub_nvr_dirs = [p for p in d.iterdir() if p.is_dir() and p.name not in VALID_SLOTS]
+            if sub_nvr_dirs:
+                for nd in sub_nvr_dirs:
+                    for sn, info in _collect_slots_in_dir(nd).items():
+                        cur = merged_slots.setdefault(sn, {"total": 0, "ok": 0, "problems": 0, "timestamp": ""})
+                        cur["total"] += info["total"]
+                        cur["ok"] += info["ok"]
+                        cur["problems"] += info["problems"]
+                        if info["timestamp"] > cur["timestamp"]:
+                            cur["timestamp"] = info["timestamp"]
+            else:
+                merged_slots = _collect_slots_in_dir(d)
+
+        if merged_slots:
+            entries.append({"date": d.name, "slots": merged_slots})
     return entries
 
 
-def save_live_frame_photo(cfg: dict[str, Any], channel: int, frame_bytes: bytes) -> dict[str, Any]:
-    """Save a live-viewed JPEG frame into snapshots/YYYY-MM-DD/live/chXX_HHMMSS.jpg without touching morning/evening."""
-    now = dt.datetime.now()
-    date_str = now.strftime("%Y-%m-%d")
-    ts_compact = now.strftime("%H%M%S")
-    snap_dir = resolve_snapshots_dir(cfg)
-    live_dir = snap_dir / date_str / "live"
-    live_dir.mkdir(parents=True, exist_ok=True)
-    fname = f"ch{int(channel):02d}_{ts_compact}.jpg"
-    out_path = live_dir / fname
-    out_path.write_bytes(frame_bytes)
+def load_run(snapshots_dir: Path, date_str: str, slot: str, nvr_id: str | None = None) -> dict[str, Any] | None:
+    if not _DATE_RE.match(date_str) or slot not in VALID_SLOTS:
+        return None
+    date_dir = snapshots_dir / date_str
+    if not date_dir.is_dir():
+        return None
+
+    if nvr_id and nvr_id != "all":
+        for cand in (date_dir / nvr_id / slot / "report.json", date_dir / slot / "report.json"):
+            if cand.exists():
+                try:
+                    return json.loads(cand.read_text(encoding="utf-8"))
+                except Exception:
+                    return None
+        return None
+
+    sub_nvr_dirs = sorted([p for p in date_dir.iterdir() if p.is_dir() and p.name not in VALID_SLOTS], key=lambda p: p.name)
+    if not sub_nvr_dirs:
+        flat = date_dir / slot / "report.json"
+        if flat.exists():
+            try:
+                return json.loads(flat.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        return None
+
+    all_cams: list[dict[str, Any]] = []
+    all_hdd: list[dict[str, Any]] = []
+    hosts: list[str] = []
+    latest_ts = ""
+    demo_mode = False
+    for nd in sub_nvr_dirs:
+        rep_file = nd / slot / "report.json"
+        if not rep_file.exists():
+            continue
+        try:
+            rep = json.loads(rep_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        demo_mode = demo_mode or bool(rep.get("demo_mode"))
+        if rep.get("host"):
+            hosts.append(str(rep["host"]))
+        if rep.get("timestamp", "") > latest_ts:
+            latest_ts = rep["timestamp"]
+        all_cams.extend(rep.get("cameras", []))
+        all_hdd.extend(rep.get("hdd", []))
+
+    if not all_cams:
+        return None
     return {
         "ok": True,
+        "demo_mode": demo_mode,
+        "nvr_id": "all",
+        "nvr_name": f"Все регистраторы ({len(sub_nvr_dirs)})",
         "date": date_str,
-        "slot": "live",
-        "path": str(out_path),
-        "url": f"/snapshots/{date_str}/live/{fname}",
-        "bytes": len(frame_bytes),
+        "slot": slot,
+        "timestamp": latest_ts,
+        "host": ", ".join(hosts),
+        "error": None,
+        "hdd": all_hdd,
+        "cameras": all_cams,
+        "summary": {
+            "total": len(all_cams),
+            "ok": sum(1 for c in all_cams if c["status"] == "ok"),
+            "warning": sum(1 for c in all_cams if c["status"] == "warning"),
+            "offline": sum(1 for c in all_cams if c["status"] in ("offline", "error")),
+        },
     }
-
-
-def load_run(snapshots_dir: Path, date_str: str, slot: str) -> dict[str, Any] | None:
-    if not _DATE_RE.match(date_str) or slot not in ("morning", "evening", "manual"):
-        return None
-    rep_file = snapshots_dir / date_str / slot / "report.json"
-    if not rep_file.exists():
-        return None
-    try:
-        return json.loads(rep_file.read_text(encoding="utf-8"))
-    except Exception:
-        return None

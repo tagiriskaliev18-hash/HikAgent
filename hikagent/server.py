@@ -1,4 +1,4 @@
-"""Local-only HTTP dashboard & REST API server (bound strictly to 127.0.0.1)."""
+"""Local-only Multi-NVR HTTP dashboard, Live MJPEG proxy & REST API server (127.0.0.1)."""
 
 from __future__ import annotations
 
@@ -11,17 +11,21 @@ from pathlib import Path
 from typing import Any
 
 from .agent import HikvisionAgent, list_ollama_models
-from .capture import list_archive_dates, load_run, run_capture, save_live_frame_photo
+from .capture import VALID_SLOTS, list_archive_dates, load_run, run_capture, save_live_frame_photo
 from .config import (
     BASE_DIR,
+    cfg_for_nvr,
+    get_nvr_by_id,
+    get_nvrs,
     is_nvr_configured,
     load_config,
     mask_config,
+    normalize_nvr,
     resolve_snapshots_dir,
     save_config,
 )
-from .demo import ensure_demo_archive
-from .hikvision import HikvisionClient, open_nvr_ie
+from .demo import DEMO_NVRS, ensure_demo_archive
+from .hikvision import HikvisionClient, open_nvr_ie, probe_nvr_ports
 from .notifier import send_windows_toast
 from .scheduler import get_tasks_status, install_tasks, remove_tasks
 
@@ -34,6 +38,7 @@ _EXTRA_MIMES = {
     ".html": "text/html; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
@@ -45,69 +50,183 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def _build_state_payload(cfg_path: Path | None = None) -> dict[str, Any]:
+def _query_live_nvr_snapshot_state(cfg: dict[str, Any], nvr: dict[str, Any]) -> dict[str, Any]:
+    hv = HikvisionClient(cfg_for_nvr(cfg, nvr))
+    dev = hv.get_device_info(timeout=5)
+    ch_res = hv.list_channels(timeout=5)
+    hdd_res = hv.get_hdd_status(timeout=5)
+    cams = [
+        {
+            "nvr_id": nvr["id"],
+            "nvr_name": nvr["name"],
+            "channel": c["channel"],
+            "stream_id": c["stream_id"],
+            "name": c["name"],
+            "ip": c.get("ip", ""),
+            "online": c["online"],
+            "status": "ok" if c["online"] else "offline",
+            "issues": [] if c["online"] else [f"Оффлайн ({c.get('raw_status', '')})"],
+            "method": "none",
+            "image_url": "",
+            "captured_at": "",
+            "metrics": {"width": 0, "height": 0, "mean_luma": None, "std_luma": None, "frozen_diff": None},
+        }
+        for c in ch_res.get("channels", [])
+    ]
+    return {
+        "ok": bool(dev.get("ok") or ch_res.get("ok")),
+        "demo_mode": False,
+        "nvr_id": nvr["id"],
+        "nvr_name": nvr["name"],
+        "date": "",
+        "slot": "",
+        "timestamp": "",
+        "host": nvr.get("host", ""),
+        "error": dev.get("error") or ch_res.get("error"),
+        "nvr_info": dev,
+        "hdd": hdd_res.get("disks", []),
+        "cameras": cams,
+        "summary": {
+            "total": len(cams),
+            "ok": sum(1 for c in cams if c["status"] == "ok"),
+            "warning": 0,
+            "offline": sum(1 for c in cams if c["status"] != "ok"),
+        },
+    }
+
+
+def _build_state_payload(cfg_path: Path | None = None, selected_nvr: str = "all") -> dict[str, Any]:
     cfg = load_config(cfg_path)
     snap_dir = resolve_snapshots_dir(cfg)
     configured = is_nvr_configured(cfg)
+    nvrs = get_nvrs(cfg)
 
+    nvr_cards: list[dict[str, Any]] = []
     if configured:
-        latest_file = snap_dir / "latest_status.json"
-        if latest_file.exists():
+        multi_file = snap_dir / "latest_multi.json"
+        cached: dict[str, Any] = {}
+        if multi_file.exists():
             try:
-                run_data = json.loads(latest_file.read_text(encoding="utf-8"))
+                raw_m = json.loads(multi_file.read_text(encoding="utf-8"))
+                if isinstance(raw_m, dict):
+                    cached = raw_m
             except Exception:
-                run_data = None
-        else:
-            run_data = None
-        if not run_data:
-            hv = HikvisionClient(cfg)
-            dev = hv.get_device_info(timeout=5)
-            ch_res = hv.list_channels(timeout=5)
-            hdd_res = hv.get_hdd_status(timeout=5)
-            cams = [
+                pass
+        # Fallback to single legacy latest_status.json if present
+        if not cached and (snap_dir / "latest_status.json").exists() and nvrs:
+            try:
+                legacy = json.loads((snap_dir / "latest_status.json").read_text(encoding="utf-8"))
+                legacy.setdefault("nvr_id", nvrs[0]["id"])
+                legacy.setdefault("nvr_name", nvrs[0]["name"])
+                for c in legacy.get("cameras", []):
+                    c.setdefault("nvr_id", nvrs[0]["id"])
+                    c.setdefault("nvr_name", nvrs[0]["name"])
+                cached[nvrs[0]["id"]] = legacy
+            except Exception:
+                pass
+
+        per_nvr_runs: dict[str, dict[str, Any]] = {}
+        for nvr in nvrs:
+            nid = nvr["id"]
+            rep = cached.get(nid)
+            if not rep:
+                rep = _query_live_nvr_snapshot_state(cfg, nvr)
+            else:
+                rep.setdefault("nvr_id", nid)
+                rep.setdefault("nvr_name", nvr["name"])
+                for c in rep.get("cameras", []):
+                    c.setdefault("nvr_id", nid)
+                    c.setdefault("nvr_name", nvr["name"])
+            per_nvr_runs[nid] = rep
+            summ = rep.get("summary", {})
+            nvr_cards.append(
                 {
-                    "channel": c["channel"],
-                    "stream_id": c["stream_id"],
-                    "name": c["name"],
-                    "ip": c.get("ip", ""),
-                    "online": c["online"],
-                    "status": "ok" if c["online"] else "offline",
-                    "issues": [] if c["online"] else [f"Оффлайн ({c.get('raw_status', '')})"],
-                    "method": "none",
-                    "image_url": "",
-                    "captured_at": "",
-                    "metrics": {"width": 0, "height": 0, "mean_luma": None, "std_luma": None, "frozen_diff": None},
+                    "id": nid,
+                    "name": nvr["name"],
+                    "host": nvr["host"],
+                    "port": nvr["port"],
+                    "use_https": nvr["use_https"],
+                    "ok": bool(rep.get("ok")),
+                    "total": int(summ.get("total", 0)),
+                    "problems": int(summ.get("warning", 0)) + int(summ.get("offline", 0)),
                 }
-                for c in ch_res.get("channels", [])
-            ]
+            )
+
+        active_id = selected_nvr if (selected_nvr == "all" or selected_nvr in per_nvr_runs) else ("all" if len(nvrs) > 1 else nvrs[0]["id"])
+        if active_id != "all" and active_id in per_nvr_runs:
+            run_data = per_nvr_runs[active_id]
+        else:
+            all_cams: list[dict[str, Any]] = []
+            all_hdd: list[dict[str, Any]] = []
+            hosts: list[str] = []
+            latest_ts = ""
+            latest_date = ""
+            latest_slot = ""
+            any_ok = False
+            for nvr in nvrs:
+                r = per_nvr_runs[nvr["id"]]
+                any_ok = any_ok or bool(r.get("ok"))
+                if r.get("host"):
+                    hosts.append(str(r["host"]))
+                if r.get("timestamp", "") > latest_ts:
+                    latest_ts = r["timestamp"]
+                    latest_date = r.get("date", "")
+                    latest_slot = r.get("slot", "")
+                all_cams.extend(r.get("cameras", []))
+                all_hdd.extend(r.get("hdd", []))
             run_data = {
-                "ok": bool(dev.get("ok") or ch_res.get("ok")),
+                "ok": any_ok,
                 "demo_mode": False,
-                "date": "",
-                "slot": "",
-                "timestamp": "",
-                "host": cfg.get("nvr", {}).get("host", ""),
-                "error": dev.get("error") or ch_res.get("error"),
-                "nvr_info": dev,
-                "hdd": hdd_res.get("disks", []),
-                "cameras": cams,
+                "nvr_id": "all",
+                "nvr_name": f"Все регистраторы ({len(nvrs)})",
+                "date": latest_date,
+                "slot": latest_slot,
+                "timestamp": latest_ts,
+                "host": ", ".join(hosts),
+                "error": None if any_ok else "Нет связи с регистраторами",
+                "hdd": all_hdd,
+                "cameras": all_cams,
                 "summary": {
-                    "total": len(cams),
-                    "ok": sum(1 for c in cams if c["status"] == "ok"),
-                    "warning": 0,
-                    "offline": sum(1 for c in cams if c["status"] != "ok"),
+                    "total": len(all_cams),
+                    "ok": sum(1 for c in all_cams if c["status"] == "ok"),
+                    "warning": sum(1 for c in all_cams if c["status"] == "warning"),
+                    "offline": sum(1 for c in all_cams if c["status"] in ("offline", "error")),
                 },
             }
-        dates = list_archive_dates(snap_dir)
+        dates = list_archive_dates(snap_dir, nvr_id=active_id)
     else:
-        run_data = ensure_demo_archive(snap_dir)
-        dates = list_archive_dates(snap_dir / "_demo")
+        active_id = selected_nvr if selected_nvr in {d["id"] for d in DEMO_NVRS} else "all"
+        run_data = ensure_demo_archive(snap_dir, nvr_id=None if active_id == "all" else active_id)
+        for d in DEMO_NVRS:
+            r_d = ensure_demo_archive(snap_dir, nvr_id=d["id"])
+            s_d = r_d.get("summary", {})
+            nvr_cards.append(
+                {
+                    "id": d["id"],
+                    "name": d["name"],
+                    "host": d["host"],
+                    "port": 80,
+                    "use_https": False,
+                    "ok": True,
+                    "total": int(s_d.get("total", 0)),
+                    "problems": int(s_d.get("warning", 0)) + int(s_d.get("offline", 0)),
+                }
+            )
+        dates = list_archive_dates(snap_dir / "_demo", nvr_id=active_id)
 
-    ollama_info = list_ollama_models(cfg.get("llm", {}).get("ollama_url", "http://127.0.0.1:11434"))
+    llm_cfg = cfg.get("llm", {})
+    provider = str(llm_cfg.get("provider") or "ollama")
+    ollama_info = (
+        list_ollama_models(llm_cfg.get("ollama_url", "http://127.0.0.1:11434"))
+        if provider == "ollama"
+        else {"online": bool(llm_cfg.get("api_base")), "models": []}
+    )
     return {
         "ok": True,
         "configured": configured,
         "demo_mode": not configured,
+        "nvrs": nvr_cards,
+        "active_nvr": active_id,
         "run": run_data,
         "dates": dates,
         "schedule": {
@@ -115,11 +234,21 @@ def _build_state_payload(cfg_path: Path | None = None) -> dict[str, Any]:
             "tasks": get_tasks_status(),
         },
         "llm": {
-            "model": cfg.get("llm", {}).get("model", "huihui_ai/qwen3-abliterated:8b"),
+            "provider": provider,
+            "model": llm_cfg.get("model", "huihui_ai/qwen3-abliterated:8b"),
             "online": ollama_info["online"],
             "available_models": ollama_info["models"],
         },
     }
+
+
+def _parse_nvr_and_channel(tail: str) -> tuple[str | None, int | None]:
+    parts = [p for p in tail.strip("/").split("/") if p]
+    if len(parts) == 1 and parts[0].isdigit():
+        return None, int(parts[0])
+    if len(parts) >= 2 and parts[1].isdigit():
+        return urllib.parse.unquote(parts[0]), int(parts[1])
+    return None, None
 
 
 def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
@@ -135,7 +264,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store" if content_type.startswith("application/json") else "public, max-age=3600")
+            self.send_header("Cache-Control", "no-store" if content_type.startswith(("application/json", "image/jpeg")) else "public, max-age=3600")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
@@ -168,11 +297,20 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             mime = _EXTRA_MIMES.get(candidate.suffix.lower()) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
             self._send_bytes(200, candidate.read_bytes(), mime)
 
-        def _stream_live_mjpeg(self, channel: int, stream: str, fps: float, save_photo: bool = False) -> None:
+        def _stream_live_mjpeg(
+            self,
+            nvr_id: str | None,
+            channel: int,
+            stream: str,
+            fps: float,
+            save_photo: bool = False,
+            camera_ip: str = "",
+            camera_name: str = "",
+        ) -> None:
             cfg = load_config(cfg_path)
             if not is_nvr_configured(cfg):
                 snap_root = resolve_snapshots_dir(cfg)
-                rep = ensure_demo_archive(snap_root)
+                rep = ensure_demo_archive(snap_root, nvr_id=nvr_id)
                 cam = next((c for c in rep.get("cameras", []) if int(c["channel"]) == channel), None)
                 if not cam or not cam.get("image_path"):
                     self._send_json(404, {"ok": False, "error": "Demo camera not found"})
@@ -186,17 +324,20 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 self.end_headers()
                 try:
                     for _ in range(3):
-                        header = (
-                            f"--frame\r\nContent-Type: {ctype}\r\nContent-Length: {len(raw)}\r\n\r\n"
-                        ).encode("ascii")
+                        header = f"--frame\r\nContent-Type: {ctype}\r\nContent-Length: {len(raw)}\r\n\r\n".encode("ascii")
                         self.wfile.write(header + raw + b"\r\n")
                         self.wfile.flush()
-                        time.sleep(0.4)
+                        time.sleep(0.35)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
                 return
 
-            hv = HikvisionClient(cfg)
+            nvr = get_nvr_by_id(cfg, nvr_id)
+            if not nvr:
+                self._send_json(404, {"ok": False, "error": f"Регистратор '{nvr_id}' не найден"})
+                return
+
+            hv = HikvisionClient(cfg_for_nvr(cfg, nvr))
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -204,19 +345,17 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             self.send_header("Connection", "close")
             self.end_headers()
 
-            gen = hv.iter_mjpeg_frames(channel, stream=stream, target_fps=fps)
+            gen = hv.iter_mjpeg_frames(channel, stream=stream, target_fps=fps, camera_ip=camera_ip)
             saved_once = False
             try:
                 for frame in gen:
                     if save_photo and not saved_once:
                         try:
-                            save_live_frame_photo(cfg, channel, frame)
+                            save_live_frame_photo(cfg, channel, frame, nvr_id=nvr["id"], camera_name=camera_name)
                         except Exception:
                             pass
                         saved_once = True
-                    header = (
-                        f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n"
-                    ).encode("ascii")
+                    header = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n".encode("ascii")
                     self.wfile.write(header + frame + b"\r\n")
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -245,19 +384,20 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 return
 
             if path.startswith("/api/live-frame/"):
-                ch_s = path[len("/api/live-frame/"):].strip("/")
-                if not ch_s.isdigit():
+                nvr_id, ch = _parse_nvr_and_channel(path[len("/api/live-frame/"):])
+                if ch is None:
                     self._send_json(400, {"ok": False, "error": "Invalid channel"})
                     return
-                ch = int(ch_s)
                 stream = (qs.get("stream", ["sub"])[0]).strip().lower()
                 if stream not in ("sub", "main"):
                     stream = "sub"
                 save_flag = (qs.get("save", ["0"])[0]).strip() in ("1", "true", "yes")
+                cam_ip = (qs.get("ip", [""])[0]).strip()
+                cam_name = (qs.get("name", [""])[0]).strip()
                 cfg = load_config(cfg_path)
                 if not is_nvr_configured(cfg):
                     snap_root = resolve_snapshots_dir(cfg)
-                    rep = ensure_demo_archive(snap_root)
+                    rep = ensure_demo_archive(snap_root, nvr_id=nvr_id)
                     cam = next((c for c in rep.get("cameras", []) if int(c["channel"]) == ch), None)
                     if not cam or not cam.get("image_path"):
                         self._send_json(404, {"ok": False, "error": "Demo camera not found"})
@@ -266,56 +406,75 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                     ctype = "image/svg+xml" if p.suffix.lower() == ".svg" else "image/jpeg"
                     self._send_bytes(200, p.read_bytes(), ctype)
                     return
-                frame, err = HikvisionClient(cfg).fetch_live_jpeg(ch, stream=stream, timeout=6)
+                nvr = get_nvr_by_id(cfg, nvr_id)
+                if not nvr:
+                    self._send_json(404, {"ok": False, "error": "NVR not found"})
+                    return
+                frame, err = HikvisionClient(cfg_for_nvr(cfg, nvr)).fetch_live_jpeg(ch, stream=stream, timeout=6, camera_ip=cam_ip)
                 if not frame:
                     self._send_json(502, {"ok": False, "error": err or "Live frame unavailable"})
                     return
                 if save_flag:
                     try:
-                        save_live_frame_photo(cfg, ch, frame)
+                        save_live_frame_photo(cfg, ch, frame, nvr_id=nvr["id"], camera_name=cam_name)
                     except Exception:
                         pass
                 self._send_bytes(200, frame, "image/jpeg")
                 return
 
             if path.startswith("/api/live/"):
-                ch_s = path[len("/api/live/"):].strip("/")
-                if not ch_s.isdigit():
+                nvr_id, ch = _parse_nvr_and_channel(path[len("/api/live/"):])
+                if ch is None:
                     self._send_json(400, {"ok": False, "error": "Invalid channel"})
                     return
-                ch = int(ch_s)
                 stream = (qs.get("stream", ["sub"])[0]).strip().lower()
                 if stream not in ("sub", "main"):
                     stream = "sub"
                 save_photo = (qs.get("save_photo", ["1"])[0]).strip() in ("1", "true", "yes")
+                cam_ip = (qs.get("ip", [""])[0]).strip()
+                cam_name = (qs.get("name", [""])[0]).strip()
                 try:
                     fps = float(qs.get("fps", ["6"])[0])
                 except ValueError:
                     fps = 6.0
-                self._stream_live_mjpeg(ch, stream=stream, fps=max(1.0, min(fps, 15.0)), save_photo=save_photo)
+                self._stream_live_mjpeg(
+                    nvr_id=nvr_id,
+                    channel=ch,
+                    stream=stream,
+                    fps=max(1.0, min(fps, 15.0)),
+                    save_photo=save_photo,
+                    camera_ip=cam_ip,
+                    camera_name=cam_name,
+                )
                 return
 
             if path == "/api/state":
-                self._send_json(200, _build_state_payload(cfg_path))
+                sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
+                self._send_json(200, _build_state_payload(cfg_path, selected_nvr=sel_nvr))
                 return
+
             if path == "/api/dates":
+                sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
                 cfg = load_config(cfg_path)
                 snap_root = resolve_snapshots_dir(cfg)
                 base = snap_root if is_nvr_configured(cfg) else (snap_root / "_demo")
-                self._send_json(200, {"ok": True, "dates": list_archive_dates(base)})
+                self._send_json(200, {"ok": True, "dates": list_archive_dates(base, nvr_id=sel_nvr)})
                 return
+
             if path == "/api/run":
                 date_s = (qs.get("date", [""])[0]).strip()
                 slot_s = (qs.get("slot", ["morning"])[0]).strip()
+                sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
                 cfg = load_config(cfg_path)
                 snap_root = resolve_snapshots_dir(cfg)
                 base = snap_root if is_nvr_configured(cfg) else (snap_root / "_demo")
-                rep = load_run(base, date_s, slot_s)
+                rep = load_run(base, date_s, slot_s, nvr_id=sel_nvr)
                 if not rep:
                     self._send_json(404, {"ok": False, "error": f"Слот {date_s}/{slot_s} не найден"})
                     return
                 self._send_json(200, {"ok": True, "run": rep})
                 return
+
             if path == "/api/config":
                 cfg = load_config(cfg_path)
                 self._send_json(200, {"ok": True, "config": mask_config(cfg)})
@@ -333,23 +492,141 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             cfg = load_config(cfg_path)
 
+            if path == "/api/nvrs/probe":
+                host = str(body.get("host") or "").strip()
+                if not host:
+                    self._send_json(400, {"ok": False, "error": "Укажите IP регистратора"})
+                    return
+                open_map = probe_nvr_ports(host)
+                rec_https = False
+                rec_port = 80
+                if open_map.get(80):
+                    rec_https, rec_port = False, 80
+                elif open_map.get(443):
+                    rec_https, rec_port = True, 443
+                elif open_map.get(8080):
+                    rec_https, rec_port = False, 8080
+                elif open_map.get(8443):
+                    rec_https, rec_port = True, 8443
+                self._send_json(
+                    200,
+                    {
+                        "ok": any(open_map.values()),
+                        "host": host,
+                        "ports": {str(k): v for k, v in open_map.items()},
+                        "recommended": {"use_https": rec_https, "port": rec_port, "rtsp_port": 554},
+                    },
+                )
+                return
+
+            if path == "/api/nvrs":
+                nvrs = get_nvrs(cfg)
+                edit_id = str(body.get("id") or "").strip()
+                existing_idx = next((i for i, x in enumerate(nvrs) if x["id"] == edit_id), None) if edit_id else None
+                existing = nvrs[existing_idx] if existing_idx is not None else None
+
+                new_item = dict(existing or {})
+                for k in ("name", "host", "port", "rtsp_port", "service_port", "use_https", "username", "snapshot_stream", "channel_count_hint"):
+                    if k in body and body[k] is not None:
+                        new_item[k] = body[k]
+                pw_in = body.get("password")
+                if pw_in not in (None, "", "***"):
+                    new_item["password"] = str(pw_in)
+                elif existing:
+                    new_item["password"] = existing.get("password", "")
+                if not str(new_item.get("host") or "").strip():
+                    self._send_json(400, {"ok": False, "error": "Укажите IP или хост регистратора"})
+                    return
+
+                other_ids = {x["id"] for i, x in enumerate(nvrs) if i != existing_idx}
+                norm = normalize_nvr(new_item, index=(existing_idx + 1 if existing_idx is not None else len(nvrs) + 1), existing_ids=other_ids)
+                if existing_idx is not None:
+                    norm["id"] = existing["id"]
+                    nvrs[existing_idx] = norm
+                else:
+                    nvrs.append(norm)
+
+                cfg["nvrs"] = nvrs
+                save_config(cfg, cfg_path)
+
+                test_res = None
+                if body.get("test_connection", True):
+                    hv = HikvisionClient(cfg_for_nvr(cfg, norm))
+                    test_res = hv.get_device_info(timeout=6)
+                    if (not test_res.get("ok")) and ("401" in str(test_res.get("error") or "")) and norm["username"] != norm["username"].lower():
+                        norm["username"] = norm["username"].lower()
+                        hv2 = HikvisionClient(cfg_for_nvr(cfg, norm))
+                        t2 = hv2.get_device_info(timeout=6)
+                        if t2.get("ok"):
+                            hv = hv2
+                            test_res = t2
+                            save_config(cfg, cfg_path)
+                    if test_res.get("ok"):
+                        ch_r = hv.list_channels(timeout=5)
+                        test_res["channels_count"] = len(ch_r.get("channels", []))
+
+                self._send_json(200, {"ok": True, "nvr_id": norm["id"], "config": mask_config(load_config(cfg_path)), "test": test_res})
+                return
+
+            if path == "/api/nvrs/delete":
+                target_id = str(body.get("id") or "").strip()
+                nvrs = [x for x in get_nvrs(cfg) if x["id"] != target_id]
+                cfg["nvrs"] = nvrs
+                save_config(cfg, cfg_path)
+                self._send_json(200, {"ok": True, "config": mask_config(load_config(cfg_path))})
+                return
+
+            if path == "/api/channel-override":
+                nid = str(body.get("nvr_id") or "").strip()
+                ch_s = str(int(body.get("channel") or 0))
+                nvrs = get_nvrs(cfg)
+                target = next((x for x in nvrs if x["id"] == nid), None) or (nvrs[0] if nvrs else None)
+                if not target or ch_s == "0":
+                    self._send_json(400, {"ok": False, "error": "Не указан регистратор или канал"})
+                    return
+                ov_map = dict(target.get("channel_overrides") or {})
+                cur = dict(ov_map.get(ch_s) or {})
+                snap_url = str(body.get("snapshot_url") or "").strip()
+                rtsp_url = str(body.get("rtsp_url") or "").strip()
+                cam_user = str(body.get("username") or "").strip()
+                cam_pass = body.get("password")
+                if snap_url or rtsp_url or cam_user or (cam_pass not in (None, "", "***")):
+                    cur["snapshot_url"] = snap_url
+                    cur["rtsp_url"] = rtsp_url
+                    cur["username"] = cam_user
+                    if cam_pass not in (None, "", "***"):
+                        cur["password"] = str(cam_pass)
+                    ov_map[ch_s] = cur
+                else:
+                    ov_map.pop(ch_s, None)
+                target["channel_overrides"] = ov_map
+                cfg["nvrs"] = nvrs
+                save_config(cfg, cfg_path)
+                self._send_json(200, {"ok": True, "nvr_id": target["id"], "channel": int(ch_s)})
+                return
+
             if path == "/api/capture":
                 ch = body.get("channel")
+                nid = str(body.get("nvr_id") or "").strip()
+                if nid == "all":
+                    nid = ""
                 slot = str(body.get("slot") or "manual")
-                if slot not in ("morning", "evening", "manual"):
+                if slot not in VALID_SLOTS:
                     slot = "manual"
                 ch_filter = [int(ch)] if ch else None
-                res = run_capture(cfg, slot=slot, channels_filter=ch_filter, notify=ch_filter is None)
+                res = run_capture(cfg, slot=slot, channels_filter=ch_filter, notify=ch_filter is None, nvr_id=nid or None)
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             if path == "/api/diagnose":
                 host = str(body.get("host") or "").strip() or None
+                nid = str(body.get("nvr_id") or "").strip() or None
                 ch = int(body["channel"]) if body.get("channel") else None
                 if not host and not is_nvr_configured(cfg):
-                    self._send_json(400, {"ok": False, "error": "NVR не настроен. Укажите IP и пароль в Настройках."})
+                    self._send_json(400, {"ok": False, "error": "Регистратор не настроен. Нажмите «+ Добавить NVR»."})
                     return
-                res = HikvisionClient(cfg).diagnose_network(host=host, channel=ch)
+                nvr = get_nvr_by_id(cfg, None if nid == "all" else nid)
+                res = HikvisionClient(cfg_for_nvr(cfg, nvr) if nvr else cfg).diagnose_network(host=host, channel=ch)
                 self._send_json(200, res)
                 return
 
@@ -364,23 +641,36 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 return
 
             if path == "/api/config":
-                incoming_nvr = body.get("nvr") or {}
-                existing_pw = str(cfg.get("nvr", {}).get("password") or "")
-                new_pw = incoming_nvr.get("password")
-                if new_pw in (None, "", "***") and not body.get("clear_password"):
-                    incoming_nvr["password"] = existing_pw
-                body["nvr"] = incoming_nvr
-                test_conn = bool(body.pop("test_connection", False))
-                body.pop("clear_password", None)
-                if "nvr" in body and isinstance(body["nvr"], dict):
-                    body["nvr"].pop("password_set", None)
+                # Update global settings (schedule, llm, storage) + optional legacy single-nvr
+                if "nvr" in body and isinstance(body["nvr"], dict) and str(body["nvr"].get("host") or "").strip():
+                    nvrs = get_nvrs(cfg)
+                    inc = dict(body["nvr"])
+                    old_pw = str(nvrs[0].get("password") or "") if nvrs else ""
+                    if inc.get("password") in (None, "", "***"):
+                        inc["password"] = old_pw
+                    norm0 = normalize_nvr(inc, index=1)
+                    if nvrs:
+                        norm0["id"] = nvrs[0]["id"]
+                        nvrs[0] = norm0
+                    else:
+                        nvrs = [norm0]
+                    cfg["nvrs"] = nvrs
 
-                save_config(body, cfg_path)
+                if "schedule" in body and isinstance(body["schedule"], dict):
+                    cfg["schedule"].update(body["schedule"])
+                if "storage" in body and isinstance(body["storage"], dict):
+                    cfg["storage"].update(body["storage"])
+                if "llm" in body and isinstance(body["llm"], dict):
+                    inc_llm = dict(body["llm"])
+                    existing_ak = str(cfg.get("llm", {}).get("api_key") or "")
+                    if inc_llm.get("api_key") in (None, "", "***") and not body.get("clear_api_key"):
+                        inc_llm["api_key"] = existing_ak
+                    inc_llm.pop("api_key_set", None)
+                    cfg["llm"].update(inc_llm)
+
+                save_config(cfg, cfg_path)
                 updated = load_config(cfg_path)
-                test_res = None
-                if test_conn and is_nvr_configured(updated):
-                    test_res = HikvisionClient(updated).get_device_info(timeout=6)
-                self._send_json(200, {"ok": True, "config": mask_config(updated), "test": test_res})
+                self._send_json(200, {"ok": True, "config": mask_config(updated)})
                 return
 
             if path == "/api/schedule":
@@ -413,10 +703,12 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 return
 
             if path == "/api/open-ie":
-                if not is_nvr_configured(cfg):
-                    self._send_json(400, {"ok": False, "error": "Сначала укажите IP и учётные данные NVR в Настройках."})
+                nid = str(body.get("nvr_id") or "").strip() or None
+                nvr = get_nvr_by_id(cfg, None if nid == "all" else nid)
+                if not nvr or not str(nvr.get("host") or "").strip():
+                    self._send_json(400, {"ok": False, "error": "Сначала добавьте регистратор в Настройках."})
                     return
-                res = open_nvr_ie(cfg)
+                res = open_nvr_ie(cfg_for_nvr(cfg, nvr))
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 

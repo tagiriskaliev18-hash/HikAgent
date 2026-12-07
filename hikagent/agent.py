@@ -10,14 +10,14 @@ import urllib.request
 from typing import Any
 
 from .capture import list_archive_dates, load_run, run_capture
-from .config import is_nvr_configured, resolve_snapshots_dir
+from .config import cfg_for_nvr, get_nvr_by_id, get_nvrs, is_nvr_configured, resolve_snapshots_dir
 from .demo import ensure_demo_archive
 from .hikvision import HikvisionClient
 from .scheduler import get_tasks_status
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
-SYSTEM_PROMPT = """Ты — инженер систем видеонаблюдения Hikvision и сетевой диагностики, работающий локально на ПК пользователя (RTX 3070 + Ollama).
+SYSTEM_PROMPT = """Ты — инженер систем видеонаблюдения Hikvision и сетевой диагностики, работающий локально на ПК пользователя.
 Твоя задача — помогать с любыми вопросами по камерам Hikvision, NVR/DVR регистраторам, подключениям (ISAPI, RTSP 554, HTTP 80/443, сервисный порт 8000, PoE-питание, SADP, iVMS-4200, потоки main/sub 101/102, жёсткие диски).
 
 Правила работы:
@@ -135,14 +135,24 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _http_json(method: str, url: str, payload: dict[str, Any] | None = None, timeout: float = 15.0) -> tuple[int, Any]:
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 15.0,
+    extra_headers: dict[str, str] | None = None,
+    direct: bool = True,
+) -> tuple[int, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"User-Agent": "HikAgent/1.0"}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = _DIRECT_OPENER if direct else urllib.request.build_opener()
     try:
-        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return int(resp.status), json.loads(raw)
     except urllib.error.HTTPError as exc:
@@ -167,12 +177,15 @@ def _strip_think(text: str) -> str:
 
 
 class HikvisionAgent:
-    """Tool-calling local Ollama assistant for Hikvision NVR & cameras."""
+    """Tool-calling AI assistant (local Ollama, remote OpenAI-compatible API, + built-in direct tool fallback)."""
 
     def __init__(self, cfg: dict[str, Any]):
         self.cfg = cfg
         llm = cfg.get("llm", {})
+        self.provider = str(llm.get("provider") or "ollama").strip().lower()
         self.ollama_url = str(llm.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
+        self.api_base = str(llm.get("api_base") or "").rstrip("/")
+        self.api_key = str(llm.get("api_key") or "").strip()
         self.model = str(llm.get("model") or "huihui_ai/qwen3-abliterated:8b")
         self.temperature = float(llm.get("temperature") or 0.25)
         self.think = bool(llm.get("think", False))
@@ -180,40 +193,72 @@ class HikvisionAgent:
     def _latest_report(self) -> dict[str, Any]:
         snap_dir = resolve_snapshots_dir(self.cfg)
         if is_nvr_configured(self.cfg):
-            latest_file = snap_dir / "latest_status.json"
-            if latest_file.exists():
+            multi_file = snap_dir / "latest_multi.json"
+            if multi_file.exists():
                 try:
-                    return json.loads(latest_file.read_text(encoding="utf-8"))
+                    data = json.loads(multi_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data:
+                        nvrs = get_nvrs(self.cfg)
+                        all_cams: list[dict[str, Any]] = []
+                        all_hdd: list[dict[str, Any]] = []
+                        hosts: list[str] = []
+                        for n in nvrs:
+                            r = data.get(n["id"])
+                            if not r:
+                                continue
+                            hosts.append(f"{n['name']} ({n['host']})")
+                            all_cams.extend(r.get("cameras", []))
+                            all_hdd.extend(r.get("hdd", []))
+                        if all_cams or hosts:
+                            return {
+                                "ok": True,
+                                "demo_mode": False,
+                                "host": ", ".join(hosts),
+                                "hdd": all_hdd,
+                                "cameras": all_cams,
+                                "summary": {
+                                    "total": len(all_cams),
+                                    "ok": sum(1 for c in all_cams if c["status"] == "ok"),
+                                    "warning": sum(1 for c in all_cams if c["status"] == "warning"),
+                                    "offline": sum(1 for c in all_cams if c["status"] in ("offline", "error")),
+                                },
+                            }
                 except Exception:
                     pass
-            # Query NVR live metadata without saving if no snapshot run exists yet
-            hv = HikvisionClient(self.cfg)
-            dev = hv.get_device_info()
-            ch = hv.list_channels()
-            hdd = hv.get_hdd_status()
-            cams = [
-                {
-                    "channel": c["channel"],
-                    "name": c["name"],
-                    "ip": c.get("ip", ""),
-                    "online": c["online"],
-                    "status": "ok" if c["online"] else "offline",
-                    "issues": [] if c["online"] else [f"Оффлайн ({c.get('raw_status', '')})"],
-                }
-                for c in ch.get("channels", [])
-            ]
+            # Live metadata across all configured NVRs
+            all_cams = []
+            all_hdd = []
+            hosts = []
+            for nvr in get_nvrs(self.cfg):
+                hv = HikvisionClient(cfg_for_nvr(self.cfg, nvr))
+                ch = hv.list_channels(timeout=5)
+                hdd = hv.get_hdd_status(timeout=5)
+                hosts.append(f"{nvr['name']} ({nvr['host']})")
+                all_hdd.extend(hdd.get("disks", []))
+                for c in ch.get("channels", []):
+                    all_cams.append(
+                        {
+                            "nvr_id": nvr["id"],
+                            "nvr_name": nvr["name"],
+                            "channel": c["channel"],
+                            "name": c["name"],
+                            "ip": c.get("ip", ""),
+                            "online": c["online"],
+                            "status": "ok" if c["online"] else "offline",
+                            "issues": [] if c["online"] else [f"Оффлайн ({c.get('raw_status', '')})"],
+                        }
+                    )
             return {
-                "ok": dev.get("ok") or ch.get("ok"),
+                "ok": bool(all_cams),
                 "demo_mode": False,
-                "host": self.cfg.get("nvr", {}).get("host", ""),
-                "nvr_info": dev,
-                "hdd": hdd.get("disks", []),
-                "cameras": cams,
+                "host": ", ".join(hosts),
+                "hdd": all_hdd,
+                "cameras": all_cams,
                 "summary": {
-                    "total": len(cams),
-                    "ok": sum(1 for c in cams if c["status"] == "ok"),
+                    "total": len(all_cams),
+                    "ok": sum(1 for c in all_cams if c["status"] == "ok"),
                     "warning": 0,
-                    "offline": sum(1 for c in cams if c["status"] != "ok"),
+                    "offline": sum(1 for c in all_cams if c["status"] != "ok"),
                 },
             }
         return ensure_demo_archive(snap_dir)
@@ -271,7 +316,9 @@ class HikvisionAgent:
             ch = int(args["channel"]) if args.get("channel") else None
             if not host and not is_nvr_configured(self.cfg):
                 return {"ok": False, "demo_mode": True, "error": "NVR не настроен и IP не указан."}
-            return HikvisionClient(self.cfg).diagnose_network(host=host, channel=ch)
+            nvr0 = get_nvr_by_id(self.cfg)
+            client_cfg = cfg_for_nvr(self.cfg, nvr0) if nvr0 else self.cfg
+            return HikvisionClient(client_cfg).diagnose_network(host=host, channel=ch)
 
         if name == "list_snapshot_dates":
             if is_nvr_configured(self.cfg):
@@ -292,6 +339,153 @@ class HikvisionAgent:
 
         return {"ok": False, "error": f"Неизвестный инструмент: {name}"}
 
+    def _offline_tool_fallback(self, user_message: str, reason: str, t0: float) -> dict[str, Any]:
+        """Execute real Hikvision diagnostic tools directly when no LLM server is running locally."""
+        low = user_message.lower()
+        tool_trace: list[dict[str, Any]] = []
+        lines: list[str] = []
+
+        ch_match = re.search(r"(?:ch|канал|камер[ауеы]?)\s*#?\s*(\d{1,2})", low)
+        ch_num = int(ch_match.group(1)) if ch_match else 0
+
+        if any(k in low for k in ("сеть", "порт", "ping", "пинг", "диагност", "554", "8000", "подключ")):
+            res = self._run_tool("diagnose_network", {"channel": ch_num} if ch_num else {})
+            tool_trace.append({"name": "diagnose_network", "args": {"channel": ch_num} if ch_num else {}, "summary": "diagnose_network()"})
+            if not res.get("ok") and res.get("error"):
+                lines.append(f"**Диагностика сети:** {res['error']}")
+            else:
+                ports_s = ", ".join(
+                    f"`{p}`: {'OPEN (' + str(v.get('latency_ms')) + ' мс)' if v.get('open') else 'CLOSED'}"
+                    for p, v in (res.get("ports") or {}).items()
+                )
+                lines.append(f"**Диагностика NVR `{res.get('host')}`:**")
+                lines.append(f"- Ping: **{'OK' if res.get('ping_ok') else 'FAIL'}**")
+                lines.append(f"- Порты: {ports_s}")
+                dev = res.get("isapi_device_info") or {}
+                if dev:
+                    lines.append(
+                        f"- ISAPI: **{'OK' if dev.get('ok') else 'ERR'}** ({dev.get('device_name') or dev.get('model') or dev.get('error') or '-'})"
+                    )
+
+        if any(k in low for k in ("диск", "hdd", "архив", "дат", "память", "запис")):
+            st = self._run_tool("get_nvr_status", {})
+            dts = self._run_tool("list_snapshot_dates", {})
+            tool_trace.append({"name": "get_nvr_status", "args": {}, "summary": "get_nvr_status()"})
+            tool_trace.append({"name": "list_snapshot_dates", "args": {}, "summary": "list_snapshot_dates()"})
+            disks = st.get("hdd") or []
+            lines.append("**Диски NVR (HDD):**")
+            if not disks:
+                lines.append("- Информация о HDD не получена.")
+            for d in disks:
+                free_gb = round((d.get("free_mb") or 0) / 1024, 1)
+                cap_gb = round((d.get("capacity_mb") or 0) / 1024, 1)
+                lines.append(f"- **{d.get('name')}**: `{d.get('status')}` (свободно {free_gb} / {cap_gb} ГБ)")
+            dates = dts.get("dates") or []
+            if dates:
+                lines.append(f"- Архив снимков: {len(dates)} дн. (последняя дата `{dates[0]['date']}`)")
+
+        if any(k in low for k in ("расписан", "планиров", "задач", "утро", "вечер")):
+            sch = self._run_tool("get_schedule_status", {})
+            tool_trace.append({"name": "get_schedule_status", "args": {}, "summary": "get_schedule_status()"})
+            lines.append("**Планировщик Windows:**")
+            for k, v in (sch.get("windows_tasks") or {}).items():
+                lines.append(f"- `{k}`: {'установлена' if v.get('installed') else 'не установлена'} (след: `{v.get('next_run') or '-'}`)")
+
+        if not lines or any(k in low for k in ("проблем", "оффлайн", "камер", "статус", "сломал", "почему", "не работает")):
+            only_p = "проблем" in low or "оффлайн" in low
+            cam_res = self._run_tool("list_cameras", {"only_problems": only_p})
+            tool_trace.append({"name": "list_cameras", "args": {"only_problems": only_p}, "summary": f"list_cameras(only_problems={only_p})"})
+            cams = cam_res.get("cameras") or []
+            if ch_num:
+                cams = [c for c in cams if int(c.get("channel") or 0) == ch_num] or cams
+            if only_p and not cams:
+                lines.append("**Проблемных камер не обнаружено** — все каналы в норме.")
+            else:
+                lines.append(f"**Камеры ({len(cams)}):**")
+                for c in cams[:16]:
+                    iss = "; ".join(c.get("issues") or []) or "OK"
+                    lines.append(f"- **CH {int(c['channel']):02d} · {c.get('name')}** (`{c.get('ip') or '-'}`): `{str(c.get('status')).upper()}` — {iss}")
+                if any(c.get("status") != "ok" for c in cams):
+                    lines.append("")
+                    lines.append("**Что проверить по проблемным каналам:** PoE-питание и патч-корд на регистраторе/коммутаторе, ping IP камеры, порт `554` (RTSP) и пароль канала в NVR.")
+
+        lines.append("")
+        lines.append(f"*(Выполнено встроенными инструментами диагностики без LLM: {reason}. Для свободного ИИ-чата подключите Ollama или удалённый OpenAI API в «Настройках».)*")
+        return {
+            "ok": True,
+            "reply": "\n".join(lines),
+            "tool_calls": tool_trace,
+            "model": "direct-tools",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+        }
+
+    def _chat_openai(self, messages: list[dict[str, Any]], t0: float) -> dict[str, Any]:
+        base = self.api_base.rstrip("/")
+        if not base:
+            return self._offline_tool_fallback(messages[-1]["content"], "API URL не задан", t0)
+        endpoint = base if base.endswith("/chat/completions") else (f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions")
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        is_local = any(h in base for h in ("127.0.0.1", "localhost"))
+        tool_trace: list[dict[str, Any]] = []
+
+        for _ in range(5):
+            payload = {
+                "model": self.model or "default",
+                "messages": messages,
+                "tools": TOOLS_SCHEMA,
+                "temperature": self.temperature,
+                "stream": False,
+            }
+            try:
+                status, data = _http_json("POST", endpoint, payload=payload, timeout=90.0, extra_headers=headers, direct=is_local)
+                if status != 200 or not isinstance(data, dict):
+                    return self._offline_tool_fallback(messages[-1]["content"], f"API HTTP {status}", t0)
+            except Exception as exc:
+                return self._offline_tool_fallback(messages[-1]["content"], f"API недоступен ({exc})", t0)
+
+            choices = data.get("choices") or []
+            if not choices:
+                return self._offline_tool_fallback(messages[-1]["content"], "пустой ответ API", t0)
+            msg = choices[0].get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                reply = _strip_think(msg.get("content") or msg.get("reasoning_content") or "")
+                return {
+                    "ok": True,
+                    "reply": reply or "Готово.",
+                    "tool_calls": tool_trace,
+                    "model": self.model,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+                }
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or {}
+                if isinstance(raw_args, str):
+                    try:
+                        raw_args = json.loads(raw_args)
+                    except Exception:
+                        raw_args = {}
+                result = self._run_tool(fn_name, raw_args if isinstance(raw_args, dict) else {})
+                tool_trace.append({"name": fn_name, "args": raw_args, "summary": f"{fn_name}({json.dumps(raw_args, ensure_ascii=False)})"})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or fn_name,
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+
+        return {
+            "ok": True,
+            "reply": "Достигнут лимит шагов диагностики; уточните вопрос по конкретной камере.",
+            "tool_calls": tool_trace,
+            "model": self.model,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+        }
+
     def chat(self, user_message: str, history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         t0 = time.perf_counter()
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -301,6 +495,9 @@ class HikvisionAgent:
             if role in ("user", "assistant") and isinstance(content, str):
                 messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": user_message})
+
+        if self.provider == "openai" and self.api_base:
+            return self._chat_openai(messages, t0)
 
         tool_trace: list[dict[str, Any]] = []
         endpoint = f"{self.ollama_url}/api/chat"
@@ -317,21 +514,9 @@ class HikvisionAgent:
             try:
                 status, data = _http_json("POST", endpoint, payload=payload, timeout=90.0)
                 if status != 200 or not isinstance(data, dict):
-                    return {
-                        "ok": False,
-                        "reply": f"Ошибка Ollama (HTTP {status}): {str(data)[:300]}",
-                        "tool_calls": tool_trace,
-                        "model": self.model,
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000),
-                    }
+                    return self._offline_tool_fallback(user_message, f"Ollama HTTP {status}", t0)
             except Exception as exc:
-                return {
-                    "ok": False,
-                    "reply": f"Не удалось подключиться к локальному Ollama ({self.ollama_url}): {exc}",
-                    "tool_calls": tool_trace,
-                    "model": self.model,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000),
-                }
+                return self._offline_tool_fallback(user_message, f"Ollama не запущен ({exc})", t0)
 
             msg = data.get("message", {})
             tool_calls = msg.get("tool_calls") or []

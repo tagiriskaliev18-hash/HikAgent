@@ -1,13 +1,14 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 import threading
 
-from hikagent.config import DEFAULT_CONFIG
+from hikagent.config import DEFAULT_NVR_TEMPLATE
 from hikagent.hikvision import HikvisionClient, build_nvr_web_url, redact_secrets
 
 
 def test_parse_isapi_device_channels_and_hdd() -> None:
-    cfg = {"nvr": {**DEFAULT_CONFIG["nvr"], "host": "192.168.1.64", "password": "SuperSecret!123"}}
+    cfg = {"nvr": {**DEFAULT_NVR_TEMPLATE, "host": "192.168.1.64", "password": "SuperSecret!123"}}
     hv = HikvisionClient(cfg)
 
     dev_xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -53,7 +54,7 @@ def test_parse_isapi_device_channels_and_hdd() -> None:
 
 
 def test_rtsp_and_secret_redaction() -> None:
-    cfg = {"nvr": {**DEFAULT_CONFIG["nvr"], "host": "192.168.1.64", "port": 8080, "username": "admin", "password": "My#Secret!9"}}
+    cfg = {"nvr": {**DEFAULT_NVR_TEMPLATE, "host": "192.168.1.64", "port": 8080, "username": "admin", "password": "My#Secret!9"}}
     hv = HikvisionClient(cfg)
     rtsp = hv.rtsp_url(101)
     assert rtsp.startswith("rtsp://admin:")
@@ -105,7 +106,7 @@ def test_stdlib_http_digest_auth_roundtrip() -> None:
     try:
         cfg = {
             "nvr": {
-                **DEFAULT_CONFIG["nvr"],
+                **DEFAULT_NVR_TEMPLATE,
                 "host": "127.0.0.1",
                 "port": port,
                 "username": expected_user,
@@ -116,6 +117,52 @@ def test_stdlib_http_digest_auth_roundtrip() -> None:
         assert dev["ok"] is True
         assert dev["device_name"] == "DS-NVR-LIVE"
         assert dev["model"] == "DS-7716NXI"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_custom1_channel_override_snapshot_fallback(tmp_path: Path) -> None:
+    fake_jpg = b"\xff\xd8\xff\xe0" + (b"\x00" * 600) + b"\xff\xd9"
+
+    class CamHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/cgi-bin/snapshot.cgi":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(fake_jpg)))
+                self.end_headers()
+                self.wfile.write(fake_jpg)
+                return
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), CamHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = {
+            "nvr": {
+                **DEFAULT_NVR_TEMPLATE,
+                "host": "127.0.0.1",
+                "port": port,
+                "username": "admin",
+                "password": "secret",
+                "channel_overrides": {
+                    "7": {"snapshot_url": f"http://127.0.0.1:{port}/cgi-bin/snapshot.cgi"},
+                },
+            }
+        }
+        out = tmp_path / "ch07.jpg"
+        res = HikvisionClient(cfg).capture_snapshot(7, 701, out, timeout=5)
+        assert res["ok"] is True
+        assert res["method"] == "custom_http"
+        assert out.read_bytes().startswith(b"\xff\xd8")
     finally:
         srv.shutdown()
         srv.server_close()

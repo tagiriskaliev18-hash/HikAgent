@@ -209,7 +209,7 @@ if (-not $NoShortcut) {
 
   $pyDir = Split-Path -Parent $activePython
   $pythonw = Join-Path $pyDir "pythonw.exe"
-  $uiTarget = if (Test-ExeWorks $pythonw @("-c", "import sys")) { $pythonw } else { $activePython }
+  $uiTarget = if (Test-Path -LiteralPath $pythonw) { $pythonw } else { $activePython }
 
   $uiLnk = Join-Path $desktopDir "Hikvision Monitor.lnk"
   $sc = $sh.CreateShortcut($uiLnk)

@@ -108,10 +108,96 @@ class HikvisionClient:
         self.password = str(nvr.get("password") or "")
         self.snapshot_stream = str(nvr.get("snapshot_stream", "main")).lower()
         self.channel_count_hint = int(nvr.get("channel_count_hint") or 0)
+        self.channel_overrides: dict[str, Any] = dict(nvr.get("channel_overrides") or {})
+        self.ffmpeg_path_hint = str(cfg.get("storage", {}).get("ffmpeg_path") or "").strip()
 
         scheme = "https" if self.use_https else "http"
         self.base_url = f"{scheme}://{self.host}:{self.port}"
         self._opener = self._build_opener()
+
+    def _find_ffmpeg(self) -> str | None:
+        if self.ffmpeg_path_hint and Path(self.ffmpeg_path_hint).is_file():
+            return self.ffmpeg_path_hint
+        found = shutil.which("ffmpeg")
+        if found:
+            return found
+        for cand in (
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files\VideoLAN\VLC\ffmpeg.exe",
+        ):
+            if Path(cand).is_file():
+                return cand
+        return None
+
+    def _fetch_direct_url_jpeg(
+        self,
+        url: str,
+        username: str = "",
+        password: str = "",
+        timeout: int = 4,
+    ) -> bytes | None:
+        u = username or self.username
+        p = password if password != "" else self.password
+        parsed = urllib.parse.urlparse(url)
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        if parsed.hostname:
+            base = f"{parsed.scheme}://{parsed.netloc}"
+            mgr.add_password(None, base, u, p)
+            mgr.add_password(None, parsed.netloc, u, p)
+            mgr.add_password(None, parsed.hostname, u, p)
+        handlers: list[Any] = [
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPDigestAuthHandler(mgr),
+            urllib.request.HTTPBasicAuthHandler(mgr),
+        ]
+        if parsed.scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, headers={"User-Agent": "HikAgent/2.0"})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                if int(resp.status) == 200:
+                    data = resp.read()
+                    if data.startswith(b"\xff\xd8"):
+                        return data
+        except Exception:
+            return None
+        return None
+
+    def _try_custom_camera_snapshot(
+        self,
+        channel: int,
+        camera_ip: str = "",
+        timeout: int = 4,
+    ) -> tuple[bytes | None, str | None]:
+        """Try per-channel custom HTTP URL or common third-party IP camera snapshot paths (for Hikvision Custom 1)."""
+        ov = self.channel_overrides.get(str(channel)) or {}
+        ov_user = str(ov.get("username") or "").strip()
+        ov_pass = str(ov.get("password") or "")
+        custom_http = str(ov.get("snapshot_url") or "").strip()
+        if custom_http:
+            data = self._fetch_direct_url_jpeg(custom_http, ov_user, ov_pass, timeout=timeout)
+            if data:
+                return data, "custom_http"
+
+        cam_ip = str(ov.get("ip") or camera_ip or "").strip()
+        if cam_ip and cam_ip != self.host:
+            for path in (
+                "/cgi-bin/snapshot.cgi",
+                "/cgi-bin/snapshot.cgi?channel=1",
+                "/snap.jpg",
+                "/onvif-http/snapshot?Profile_1",
+                "/ISAPI/Streaming/channels/101/picture",
+                "/images/snapshot.jpg",
+            ):
+                data = self._fetch_direct_url_jpeg(f"http://{cam_ip}{path}", ov_user, ov_pass, timeout=min(timeout, 3))
+                if data:
+                    return data, "direct_cam"
+        return None, None
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
         mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
@@ -354,10 +440,19 @@ class HikvisionClient:
         stream_id: int | None,
         out_path: Path,
         timeout: int = 10,
+        camera_ip: str = "",
     ) -> dict[str, Any]:
         sid = stream_id or self.stream_id_for_channel(channel)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         isapi_err = None
+        ov = self.channel_overrides.get(str(channel)) or {}
+
+        # If user explicitly configured a direct HTTP snapshot URL for this Custom channel, try it first
+        if ov.get("snapshot_url"):
+            direct_data, direct_method = self._try_custom_camera_snapshot(channel, camera_ip=camera_ip, timeout=min(timeout, 6))
+            if direct_data:
+                out_path.write_bytes(direct_data)
+                return {"ok": True, "method": direct_method or "custom_http", "bytes": len(direct_data), "error": None}
 
         candidate_sids: list[int] = []
         for s in (sid, channel * 100 + 1, channel * 100 + 2, channel):
@@ -377,16 +472,23 @@ class HikvisionClient:
                 isapi_err = redact_secrets(str(exc), self.password)
                 break
 
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            return {
-                "ok": False,
-                "method": "isapi",
-                "bytes": 0,
-                "error": f"{isapi_err or 'ISAPI failed'}; ffmpeg не найден для RTSP-резерва",
-            }
+        # On HTTP 403 (typical for Custom 1 / RTSP-only third-party cameras on Hikvision NVR), try direct camera HTTP snapshot
+        if isapi_err and "403" in isapi_err:
+            direct_data, direct_method = self._try_custom_camera_snapshot(channel, camera_ip=camera_ip, timeout=4)
+            if direct_data:
+                out_path.write_bytes(direct_data)
+                return {"ok": True, "method": direct_method or "direct_cam", "bytes": len(direct_data), "error": None}
 
-        rtsp = self.rtsp_url(sid)
+        ffmpeg = self._find_ffmpeg()
+        if not ffmpeg:
+            hint = (
+                "Камера на протоколе Custom/RTSP (NVR вернул 403 на ISAPI-фото). Укажите прямой HTTP URL фото в настройках камеры или путь к ffmpeg.exe."
+                if (isapi_err and "403" in isapi_err)
+                else f"{isapi_err or 'ISAPI failed'}; ffmpeg не найден для RTSP-резерва"
+            )
+            return {"ok": False, "method": "isapi", "bytes": 0, "error": hint}
+
+        rtsp = str(ov.get("rtsp_url") or "").strip() or self.rtsp_url(sid)
         cmd = [
             ffmpeg,
             "-y",
@@ -424,10 +526,16 @@ class HikvisionClient:
                 "error": f"ISAPI: {isapi_err}; RTSP: {redact_secrets(str(exc), self.password)}",
             }
 
-    def fetch_live_jpeg(self, channel: int, stream: str = "sub", timeout: int = 5) -> tuple[bytes | None, str | None]:
-        """Fetch a single live JPEG frame directly into memory (for live wall & MJPEG stream)."""
+    def fetch_live_jpeg(self, channel: int, stream: str = "sub", timeout: int = 5, camera_ip: str = "") -> tuple[bytes | None, str | None]:
+        """Fetch a single live JPEG frame directly into memory (ISAPI + Custom 1 direct HTTP fallback)."""
         if not self.host:
             return None, "NVR host не задан"
+        ov = self.channel_overrides.get(str(channel)) or {}
+        if ov.get("snapshot_url"):
+            data, _ = self._try_custom_camera_snapshot(channel, camera_ip=camera_ip, timeout=timeout)
+            if data:
+                return data, None
+
         primary = channel * 100 + (2 if stream == "sub" else 1)
         secondary = channel * 100 + (1 if stream == "sub" else 2)
         candidates: list[int] = []
@@ -447,14 +555,19 @@ class HikvisionClient:
             except Exception as exc:
                 last_err = redact_secrets(str(exc), self.password)
                 break
+        if "403" in last_err and camera_ip:
+            data, _ = self._try_custom_camera_snapshot(channel, camera_ip=camera_ip, timeout=3)
+            if data:
+                return data, None
         return None, last_err
 
-    def iter_mjpeg_frames(self, channel: int, stream: str = "sub", target_fps: float = 5.0):
-        """Yield live JPEG frames via RTSP->MJPEG (if ffmpeg installed) or rapid ISAPI JPEG polling."""
+    def iter_mjpeg_frames(self, channel: int, stream: str = "sub", target_fps: float = 5.0, camera_ip: str = ""):
+        """Yield live JPEG frames via RTSP->MJPEG (if ffmpeg installed) or rapid ISAPI/direct JPEG polling."""
         sid = channel * 100 + (2 if stream == "sub" else 1)
-        ffmpeg = shutil.which("ffmpeg")
+        ov = self.channel_overrides.get(str(channel)) or {}
+        ffmpeg = self._find_ffmpeg()
         if ffmpeg and self.host:
-            rtsp = self.rtsp_url(sid)
+            rtsp = str(ov.get("rtsp_url") or "").strip() or self.rtsp_url(sid)
             fps_int = max(2, min(int(round(target_fps)), 15))
             cmd = [
                 ffmpeg,
@@ -524,7 +637,7 @@ class HikvisionClient:
         consecutive_errors = 0
         while consecutive_errors < 5:
             t0 = time.perf_counter()
-            frame, _ = self.fetch_live_jpeg(channel, stream=stream, timeout=5)
+            frame, _ = self.fetch_live_jpeg(channel, stream=stream, timeout=5, camera_ip=camera_ip)
             if frame:
                 consecutive_errors = 0
                 yield frame
