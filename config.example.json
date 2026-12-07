@@ -1,0 +1,41 @@
+{
+  "nvr": {
+    "host": "192.168.1.64",
+    "port": 80,
+    "rtsp_port": 554,
+    "service_port": 8000,
+    "use_https": false,
+    "username": "admin",
+    "password": "",
+    "channel_count_hint": 0,
+    "snapshot_stream": "main"
+  },
+  "storage": {
+    "snapshots_dir": "snapshots",
+    "keep_days": 60
+  },
+  "schedule": {
+    "morning": "08:30",
+    "evening": "20:30"
+  },
+  "analysis": {
+    "black_mean_threshold": 14.0,
+    "bright_mean_threshold": 244.0,
+    "flat_std_threshold": 4.5,
+    "frozen_diff_threshold": 1.2
+  },
+  "notifications": {
+    "windows_toast": true,
+    "notify_on_ok": false
+  },
+  "llm": {
+    "ollama_url": "http://127.0.0.1:11434",
+    "model": "huihui_ai/qwen3-abliterated:8b",
+    "temperature": 0.25,
+    "think": false
+  },
+  "ui": {
+    "host": "127.0.0.1",
+    "port": 8787
+  }
+}

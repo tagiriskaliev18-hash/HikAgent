@@ -1,0 +1,20 @@
+[project]
+name = "hikagent"
+version = "1.0.0"
+description = "Lightweight Hikvision NVR monitor, dated snapshot archiver, Windows Toast alerter, telemetry dashboard & local Ollama AI assistant"
+requires-python = ">=3.10"
+dependencies = [
+  "requests>=2.31.0",
+  "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.setuptools.packages.find]
+include = ["hikagent*"]
+
+

@@ -1,0 +1,435 @@
+"""Hikvision ISAPI, RTSP (ffmpeg fallback), network diagnostics & IE-mode Web UI launcher."""
+
+from __future__ import annotations
+
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import requests
+from requests.auth import HTTPDigestAuth
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def _strip_ns(tag: str) -> str:
+    if "}" in tag:
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def _find_text(elem: ET.Element, *names: str, default: str = "") -> str:
+    wanted = set(names)
+    for node in elem.iter():
+        if _strip_ns(node.tag) in wanted and node.text is not None:
+            return node.text.strip()
+    return default
+
+
+def _iter_tag(root: ET.Element, name: str) -> list[ET.Element]:
+    return [el for el in root.iter() if _strip_ns(el.tag) == name]
+
+
+def redact_secrets(text: str, password: str) -> str:
+    if not text:
+        return text
+    if password:
+        text = text.replace(password, "***").replace(urllib.parse.quote(password, safe=""), "***")
+    return text
+
+
+def build_nvr_web_url(cfg: dict[str, Any]) -> str:
+    nvr = cfg.get("nvr", {})
+    host = str(nvr.get("host", "")).strip()
+    if not host:
+        raise ValueError("NVR host is not configured")
+    scheme = "https" if nvr.get("use_https") else "http"
+    port = int(nvr.get("port") or (443 if scheme == "https" else 80))
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}/"
+    return f"{scheme}://{host}:{port}/"
+
+
+def open_nvr_ie(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Launch classic Internet Explorer pointed at NVR web UI (for legacy Hikvision ActiveX)."""
+    try:
+        url = build_nvr_web_url(cfg)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return {"ok": False, "error": "Invalid NVR URL"}
+
+    safe_url = url.replace('"', "")
+    vbs_body = (
+        'Set ie = CreateObject("InternetExplorer.Application")\r\n'
+        f'ie.Navigate "{safe_url}"\r\n'
+        "ie.Visible = True\r\n"
+    )
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".vbs", delete=False, encoding="ascii") as tf:
+            tf.write(vbs_body)
+            vbs_path = Path(tf.name)
+        subprocess.Popen(["wscript.exe", "//Nologo", str(vbs_path)])
+        return {"ok": True, "url": url}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+class HikvisionClient:
+    """Client for Hikvision NVR/IPC ISAPI + RTSP fallback."""
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.cfg = cfg
+        nvr = cfg.get("nvr", {})
+        self.host = str(nvr.get("host", "")).strip()
+        self.port = int(nvr.get("port") or 80)
+        self.rtsp_port = int(nvr.get("rtsp_port") or 554)
+        self.service_port = int(nvr.get("service_port") or 8000)
+        self.use_https = bool(nvr.get("use_https", False))
+        self.username = str(nvr.get("username", "admin")).strip()
+        self.password = str(nvr.get("password") or "")
+        self.snapshot_stream = str(nvr.get("snapshot_stream", "main")).lower()
+        self.channel_count_hint = int(nvr.get("channel_count_hint") or 0)
+
+        scheme = "https" if self.use_https else "http"
+        self.base_url = f"{scheme}://{self.host}:{self.port}"
+        self.session = requests.Session()
+        self.session.auth = HTTPDigestAuth(self.username, self.password)
+        self.session.verify = not self.use_https
+
+    def _get(self, path: str, timeout: int = 8) -> requests.Response:
+        return self.session.get(f"{self.base_url}{path}", timeout=timeout)
+
+    def stream_id_for_channel(self, channel: int) -> int:
+        sub_offset = 2 if self.snapshot_stream == "sub" else 1
+        return channel * 100 + sub_offset
+
+    def rtsp_url(self, stream_id: int) -> str:
+        user_q = urllib.parse.quote(self.username, safe="")
+        pass_q = urllib.parse.quote(self.password, safe="")
+        return f"rtsp://{user_q}:{pass_q}@{self.host}:{self.rtsp_port}/Streaming/Channels/{stream_id}"
+
+    def parse_device_info_xml(self, xml_text: str) -> dict[str, Any]:
+        root = ET.fromstring(xml_text)
+        return {
+            "ok": True,
+            "device_name": _find_text(root, "deviceName"),
+            "model": _find_text(root, "model"),
+            "serial": _find_text(root, "serialNumber"),
+            "firmware": _find_text(root, "firmwareVersion"),
+            "mac": _find_text(root, "macAddress"),
+            "error": None,
+        }
+
+    def get_device_info(self, timeout: int = 8) -> dict[str, Any]:
+        if not self.host:
+            return {"ok": False, "error": "NVR host не задан"}
+        try:
+            resp = self._get("/ISAPI/System/deviceInfo", timeout=timeout)
+            if resp.status_code == 401:
+                return {"ok": False, "error": "HTTP 401 Unauthorized (проверьте логин/пароль NVR)"}
+            if resp.status_code != 200:
+                return {"ok": False, "error": f"HTTP {resp.status_code} от /ISAPI/System/deviceInfo"}
+            return self.parse_device_info_xml(resp.text)
+        except Exception as exc:
+            return {"ok": False, "error": redact_secrets(str(exc), self.password)}
+
+    def parse_input_proxy_channels_xml(self, xml_text: str) -> dict[int, dict[str, Any]]:
+        root = ET.fromstring(xml_text)
+        out: dict[int, dict[str, Any]] = {}
+        for item in _iter_tag(root, "InputProxyChannel"):
+            ch_raw = _find_text(item, "id")
+            if not ch_raw.isdigit():
+                continue
+            ch = int(ch_raw)
+            name = _find_text(item, "name") or f"Камера {ch:02d}"
+            ip = _find_text(item, "ipAddress")
+            out[ch] = {"channel": ch, "name": name, "ip": ip}
+        return out
+
+    def parse_input_proxy_status_xml(self, xml_text: str) -> list[dict[str, Any]]:
+        root = ET.fromstring(xml_text)
+        channels: list[dict[str, Any]] = []
+        for item in _iter_tag(root, "InputProxyChannelStatus"):
+            ch_raw = _find_text(item, "id")
+            if not ch_raw.isdigit():
+                continue
+            ch = int(ch_raw)
+            online_txt = _find_text(item, "online", default="false").lower()
+            online = online_txt == "true"
+            ip = _find_text(item, "ipAddress")
+            err_desc = _find_text(item, "chanDetectResult") or _find_text(item, "status")
+            channels.append(
+                {
+                    "channel": ch,
+                    "stream_id": self.stream_id_for_channel(ch),
+                    "name": f"Камера {ch:02d}",
+                    "online": online,
+                    "ip": ip,
+                    "source": "input_proxy",
+                    "raw_status": err_desc or ("online" if online else "offline"),
+                }
+            )
+        return sorted(channels, key=lambda c: c["channel"])
+
+    def parse_streaming_channels_xml(self, xml_text: str) -> list[dict[str, Any]]:
+        root = ET.fromstring(xml_text)
+        by_ch: dict[int, dict[str, Any]] = {}
+        for item in _iter_tag(root, "StreamingChannel"):
+            sid_raw = _find_text(item, "id")
+            if not sid_raw.isdigit():
+                continue
+            sid = int(sid_raw)
+            ch = sid // 100 if sid >= 100 else sid
+            if ch <= 0:
+                continue
+            enabled = _find_text(item, "enabled", default="true").lower() == "true"
+            name = _find_text(item, "channelName") or f"Камера {ch:02d}"
+            wanted_sid = self.stream_id_for_channel(ch)
+            if ch not in by_ch or sid == wanted_sid:
+                by_ch[ch] = {
+                    "channel": ch,
+                    "stream_id": sid if sid in (ch * 100 + 1, ch * 100 + 2) else wanted_sid,
+                    "name": name,
+                    "online": enabled,
+                    "ip": "",
+                    "source": "streaming",
+                    "raw_status": "enabled" if enabled else "disabled",
+                }
+        return [by_ch[k] for k in sorted(by_ch)]
+
+    def list_channels(self, timeout: int = 8) -> dict[str, Any]:
+        if not self.host:
+            return {"ok": False, "channels": [], "error": "NVR host не задан"}
+
+        names_by_ch: dict[int, dict[str, Any]] = {}
+        try:
+            r_meta = self._get("/ISAPI/ContentMgmt/InputProxy/channels", timeout=timeout)
+            if r_meta.status_code == 200:
+                names_by_ch = self.parse_input_proxy_channels_xml(r_meta.text)
+        except Exception:
+            pass
+
+        try:
+            r_st = self._get("/ISAPI/ContentMgmt/InputProxy/channels/status", timeout=timeout)
+            if r_st.status_code == 200:
+                chans = self.parse_input_proxy_status_xml(r_st.text)
+                for c in chans:
+                    meta = names_by_ch.get(c["channel"])
+                    if meta:
+                        if meta.get("name"):
+                            c["name"] = meta["name"]
+                        if not c.get("ip") and meta.get("ip"):
+                            c["ip"] = meta["ip"]
+                if chans:
+                    return {"ok": True, "channels": chans, "error": None}
+        except Exception:
+            pass
+
+        try:
+            r_str = self._get("/ISAPI/Streaming/channels", timeout=timeout)
+            if r_str.status_code == 200:
+                chans = self.parse_streaming_channels_xml(r_str.text)
+                if chans:
+                    return {"ok": True, "channels": chans, "error": None}
+            elif r_str.status_code == 401:
+                return {"ok": False, "channels": [], "error": "HTTP 401 Unauthorized при опросе каналов"}
+        except Exception as exc:
+            err = redact_secrets(str(exc), self.password)
+            if self.channel_count_hint > 0:
+                fallback = [
+                    {
+                        "channel": ch,
+                        "stream_id": self.stream_id_for_channel(ch),
+                        "name": f"Камера {ch:02d}",
+                        "online": True,
+                        "ip": "",
+                        "source": "hint",
+                        "raw_status": f"fallback ({err})",
+                    }
+                    for ch in range(1, self.channel_count_hint + 1)
+                ]
+                return {"ok": True, "channels": fallback, "error": err}
+            return {"ok": False, "channels": [], "error": err}
+
+        if self.channel_count_hint > 0:
+            fallback = [
+                {
+                    "channel": ch,
+                    "stream_id": self.stream_id_for_channel(ch),
+                    "name": f"Камера {ch:02d}",
+                    "online": True,
+                    "ip": "",
+                    "source": "hint",
+                    "raw_status": "channel_count_hint",
+                }
+                for ch in range(1, self.channel_count_hint + 1)
+            ]
+            return {"ok": True, "channels": fallback, "error": None}
+        return {"ok": False, "channels": [], "error": "Каналы NVR не найдены"}
+
+    def parse_hdd_xml(self, xml_text: str) -> list[dict[str, Any]]:
+        root = ET.fromstring(xml_text)
+        disks: list[dict[str, Any]] = []
+        for hdd in _iter_tag(root, "hdd"):
+            did = _find_text(hdd, "id")
+            name = _find_text(hdd, "hddName") or f"HDD {did or len(disks) + 1}"
+            status = _find_text(hdd, "status", default="unknown").lower()
+            cap_s = _find_text(hdd, "capacity", default="0")
+            free_s = _find_text(hdd, "freeSpace", default="0")
+            cap = int(cap_s) if cap_s.isdigit() else 0
+            free = int(free_s) if free_s.isdigit() else 0
+            healthy = status in ("ok", "normal", "idle", "sleeping")
+            disks.append(
+                {
+                    "id": did or str(len(disks) + 1),
+                    "name": name,
+                    "status": status,
+                    "capacity_mb": cap,
+                    "free_mb": free,
+                    "healthy": healthy,
+                }
+            )
+        return disks
+
+    def get_hdd_status(self, timeout: int = 8) -> dict[str, Any]:
+        if not self.host:
+            return {"ok": False, "disks": [], "error": "NVR host не задан"}
+        try:
+            resp = self._get("/ISAPI/ContentMgmt/Storage/hdd", timeout=timeout)
+            if resp.status_code != 200:
+                return {"ok": False, "disks": [], "error": f"HTTP {resp.status_code}"}
+            disks = self.parse_hdd_xml(resp.text)
+            return {"ok": True, "disks": disks, "error": None}
+        except Exception as exc:
+            return {"ok": False, "disks": [], "error": redact_secrets(str(exc), self.password)}
+
+    def capture_snapshot(
+        self,
+        channel: int,
+        stream_id: int | None,
+        out_path: Path,
+        timeout: int = 10,
+    ) -> dict[str, Any]:
+        sid = stream_id or self.stream_id_for_channel(channel)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        isapi_err = None
+
+        try:
+            resp = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
+            if resp.status_code == 200 and resp.content.startswith(b"\xff\xd8"):
+                out_path.write_bytes(resp.content)
+                return {"ok": True, "method": "isapi", "bytes": len(resp.content), "error": None}
+            isapi_err = f"ISAPI HTTP {resp.status_code}"
+        except Exception as exc:
+            isapi_err = redact_secrets(str(exc), self.password)
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return {
+                "ok": False,
+                "method": "isapi",
+                "bytes": 0,
+                "error": f"{isapi_err or 'ISAPI failed'}; ffmpeg не найден для RTSP-резерва",
+            }
+
+        rtsp = self.rtsp_url(sid)
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-rtsp_transport",
+            "tcp",
+            "-stimeout",
+            "8000000",
+            "-i",
+            rtsp,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            str(out_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(timeout + 6, 16))
+            if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+                return {"ok": True, "method": "rtsp", "bytes": out_path.stat().st_size, "error": None}
+            rtsp_err = redact_secrets((proc.stderr or proc.stdout or f"ffmpeg exit {proc.returncode}").strip(), self.password)
+            return {
+                "ok": False,
+                "method": "rtsp",
+                "bytes": 0,
+                "error": f"ISAPI: {isapi_err}; RTSP: {rtsp_err}",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "method": "rtsp",
+                "bytes": 0,
+                "error": f"ISAPI: {isapi_err}; RTSP: {redact_secrets(str(exc), self.password)}",
+            }
+
+    def diagnose_network(self, host: str | None = None, channel: int | None = None) -> dict[str, Any]:
+        target_host = (host or self.host or "").strip()
+        if not target_host:
+            return {"ok": False, "error": "IP/хост NVR или камеры не задан"}
+
+        ping_ok = False
+        ping_output = ""
+        try:
+            p = subprocess.run(
+                ["ping", "-n", "2", "-w", "1200", target_host],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            ping_ok = p.returncode == 0
+            ping_output = (p.stdout or p.stderr or "").strip()
+        except Exception as exc:
+            ping_output = str(exc)
+
+        ports_to_check = sorted({self.port, 80, 443, self.rtsp_port, self.service_port})
+        port_results: dict[str, dict[str, Any]] = {}
+        for port in ports_to_check:
+            t0 = time.perf_counter()
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1.8)
+            try:
+                rc = s.connect_ex((target_host, port))
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                port_results[str(port)] = {"open": rc == 0, "latency_ms": ms}
+            except Exception as exc:
+                port_results[str(port)] = {"open": False, "error": str(exc)}
+            finally:
+                s.close()
+
+        isapi_check = None
+        if target_host == self.host:
+            isapi_check = self.get_device_info(timeout=5)
+
+        rtsp_probe = None
+        if channel and int(channel) > 0 and target_host == self.host:
+            with tempfile.TemporaryDirectory() as td:
+                tmp_jpg = Path(td) / "probe.jpg"
+                rtsp_probe = self.capture_snapshot(int(channel), None, tmp_jpg, timeout=8)
+
+        return {
+            "ok": ping_ok or any(v.get("open") for v in port_results.values()),
+            "host": target_host,
+            "ping_ok": ping_ok,
+            "ping_summary": ping_output.splitlines()[-2:] if ping_output else [],
+            "ports": port_results,
+            "isapi_device_info": isapi_check,
+            "rtsp_or_snapshot_probe": rtsp_probe,
+        }

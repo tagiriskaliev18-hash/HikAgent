@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hikvision Monitor — Локальный ИИ-агент</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-mark" aria-hidden="true">M</div>
+      <div class="brand-title">Hikvision Monitor</div>
+      <span id="modePill" class="pill pill-demo">DEMO</span>
+      <span id="hostLabel" class="mono muted hide-xs">—</span>
+    </div>
+
+    <div class="topbar-metrics">
+      <div class="metric-chip"><span class="dot dot-ok"></span><span id="cntOk" class="mono">0</span><span class="metric-lbl">OK</span></div>
+      <div class="metric-chip"><span class="dot dot-warn"></span><span id="cntWarn" class="mono">0</span><span class="metric-lbl">Вним.</span></div>
+      <div class="metric-chip"><span class="dot dot-off"></span><span id="cntOff" class="mono">0</span><span class="metric-lbl">Оффлайн</span></div>
+      <div id="hddChip" class="metric-chip hide-sm"><span class="dot dot-ok"></span><span class="mono">HDD: —</span></div>
+      <div id="llmChip" class="metric-chip hide-md"><span class="dot dot-cyan"></span><span id="llmModelLabel" class="mono">Ollama</span></div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnOpenIe" class="btn btn-ghost hide-sm" type="button" title="Открыть веб-интерфейс NVR в классическом Internet Explorer">NVR в IE</button>
+      <button id="btnCaptureAll" class="btn btn-primary" type="button">Снять все</button>
+      <button id="btnSettings" class="btn btn-ghost" type="button">Настройки</button>
+    </div>
+  </header>
+
+  <div id="demoBanner" class="demo-banner hidden">
+    <span>Активен демонстрационный режим (8 камер) — укажите IP, логин и пароль регистратора Hikvision для работы с живыми потоками.</span>
+    <button id="btnBannerSetup" class="btn btn-xs btn-cyan" type="button">Подключить NVR</button>
+  </div>
+
+  <nav class="mobile-tabs" aria-label="Переключение разделов">
+    <button class="mobile-tab active" data-tab="cameras" type="button">Камеры</button>
+    <button class="mobile-tab" data-tab="chat" type="button">ИИ-Агент</button>
+  </nav>
+
+  <main class="workspace">
+    <section id="paneCameras" class="pane-cameras active-pane">
+      <div class="toolbar">
+        <div class="seg-group" role="group" aria-label="Фильтр камер">
+          <button class="seg-btn active" data-filter="all" type="button">Все <span id="fltAllCnt" class="mono">0</span></button>
+          <button class="seg-btn" data-filter="problems" type="button">Проблемы <span id="fltProbCnt" class="mono">0</span></button>
+        </div>
+
+        <div class="toolbar-right">
+          <label class="ctrl-inline">
+            <span class="muted">Дата</span>
+            <select id="dateSelect" class="select mono"></select>
+          </label>
+          <div class="seg-group" role="group" aria-label="Слот времени">
+            <button class="seg-btn active" data-slot="morning" type="button">Утро</button>
+            <button class="seg-btn" data-slot="evening" type="button">Вечер</button>
+            <button class="seg-btn" data-slot="manual" type="button">Ручной</button>
+          </div>
+          <div class="seg-group hide-sm" role="group" aria-label="Сетка">
+            <button class="seg-btn" data-cols="2" type="button">2×</button>
+            <button class="seg-btn active" data-cols="3" type="button">3×</button>
+            <button class="seg-btn" data-cols="4" type="button">4×</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="cameraGrid" class="camera-grid cols-3"></div>
+    </section>
+
+    <aside id="paneChat" class="pane-chat">
+      <div class="chat-head">
+        <div>
+          <div class="chat-title">ИИ-инженер Hikvision</div>
+          <div id="chatSub" class="chat-sub mono">Ollama · RTX 3070</div>
+        </div>
+        <span id="schedPill" class="pill pill-muted mono" title="Статус задач Планировщика Windows">08:30 / 20:30</span>
+      </div>
+
+      <div class="quick-chips">
+        <button class="chip" data-prompt="Какие камеры сейчас проблемные и что именно проверить?" type="button">Проверить проблемы</button>
+        <button class="chip" data-prompt="Какое состояние дисков HDD на регистраторе и архива?" type="button">Диски NVR</button>
+        <button class="chip" data-prompt="Проведи диагностику сети регистратора и портов 80/554/8000" type="button">Сеть и порты</button>
+      </div>
+
+      <div id="chatMessages" class="chat-messages">
+        <div class="msg msg-assistant">
+          <div class="msg-body">Готов помочь по камерам Hikvision, ISAPI, RTSP, PoE и архиву снимков. Спросите о любой камере или запустите проверку.</div>
+        </div>
+      </div>
+
+      <form id="chatForm" class="chat-form">
+        <textarea id="chatInput" class="chat-input" rows="2" placeholder="Спросить о камере, RTSP, портах, ошибке..."></textarea>
+        <button id="btnSendChat" class="btn btn-primary" type="submit">Отправить</button>
+      </form>
+    </aside>
+  </main>
+
+  <!-- Camera Inspector Modal -->
+  <div id="camModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-backdrop" data-close="camModal"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <span id="modalCh" class="mono cyan">CH 01</span>
+          <h2 id="modalTitle" class="modal-title">Камера</h2>
+        </div>
+        <div class="modal-head-actions">
+          <div class="seg-group" id="modalCompareGroup">
+            <button class="seg-btn active" data-mslot="current" type="button">Текущий</button>
+            <button class="seg-btn" data-mslot="morning" type="button">Утро</button>
+            <button class="seg-btn" data-mslot="evening" type="button">Вечер</button>
+          </div>
+          <button class="btn btn-ghost btn-xs" data-close="camModal" type="button">Закрыть</button>
+        </div>
+      </div>
+
+      <div class="modal-media">
+        <img id="modalImg" src="" alt="Снимок камеры" />
+      </div>
+
+      <div class="modal-meta mono" id="modalMeta"></div>
+      <div class="modal-issues" id="modalIssues"></div>
+
+      <div class="modal-foot">
+        <button id="btnRecaptureOne" class="btn btn-primary" type="button">Переснять кадр</button>
+        <button id="btnDiagCam" class="btn btn-ghost" type="button">Диагностика сети</button>
+        <button id="btnAskAboutCam" class="btn btn-ghost" type="button">Спросить ИИ о камере</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Slide-Over Drawer -->
+  <div id="settingsDrawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="modal-backdrop" data-close="settingsDrawer"></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h2 id="drawerTitle" class="modal-title">Настройки Hikvision &amp; Агента</h2>
+        <button class="btn btn-ghost btn-xs" data-close="settingsDrawer" type="button">Закрыть</button>
+      </div>
+
+      <form id="settingsForm" class="drawer-body">
+        <div class="form-section">
+          <div class="form-sec-title">Регистратор Hikvision NVR / DVR</div>
+          <div class="form-grid-2">
+            <label class="field">
+              <span>IP / хост NVR</span>
+              <input id="cfgHost" type="text" placeholder="192.168.1.64" class="input mono" />
+            </label>
+            <label class="field">
+              <span>Логин</span>
+              <input id="cfgUser" type="text" placeholder="admin" class="input mono" />
+            </label>
+            <label class="field">
+              <span>HTTP порт</span>
+              <input id="cfgPort" type="number" value="80" class="input mono" />
+            </label>
+            <label class="field">
+              <span>RTSP порт</span>
+              <input id="cfgRtspPort" type="number" value="554" class="input mono" />
+            </label>
+          </div>
+          <label class="field">
+            <span>Пароль NVR (оставьте без изменений, если уже задан)</span>
+            <input id="cfgPass" type="password" placeholder="••••••••" class="input mono" autocomplete="off" />
+          </label>
+          <div class="form-grid-2">
+            <label class="field">
+              <span>Поток снимка</span>
+              <select id="cfgStream" class="select mono">
+                <option value="main">main (ch*100 + 1)</option>
+                <option value="sub">sub (ch*100 + 2)</option>
+              </select>
+            </label>
+            <label class="field checkbox-field">
+              <input id="cfgHttps" type="checkbox" />
+              <span>Использовать HTTPS</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-sec-title">Авто-снимки и уведомления Windows</div>
+          <div class="form-grid-2">
+            <label class="field">
+              <span>Утренний снимок</span>
+              <input id="cfgMorning" type="time" value="08:30" class="input mono" />
+            </label>
+            <label class="field">
+              <span>Вечерний снимок</span>
+              <input id="cfgEvening" type="time" value="20:30" class="input mono" />
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btnInstallSched" class="btn btn-ghost btn-xs" type="button">Установить задачи Windows</button>
+            <button id="btnRemoveSched" class="btn btn-ghost btn-xs" type="button">Удалить задачи</button>
+            <button id="btnTestToast" class="btn btn-ghost btn-xs" type="button">Тест уведомления</button>
+          </div>
+          <div id="schedStatusBox" class="mono muted small-note"></div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-sec-title">Локальный ИИ (Ollama · RTX 3070)</div>
+          <label class="field">
+            <span>Модель</span>
+            <select id="cfgModel" class="select mono"></select>
+          </label>
+        </div>
+
+        <div id="settingsMsg" class="small-note mono"></div>
+
+        <div class="drawer-foot">
+          <button id="btnDrawerIe" class="btn btn-ghost" type="button">Открыть NVR в IE</button>
+          <button id="btnSaveSettings" class="btn btn-primary" type="submit">Сохранить и проверить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toastBar" class="toast-bar hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
