@@ -52,7 +52,7 @@ if (-not $alreadyInstalled) {
       if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit $LASTEXITCODE" }
     }
   } else {
-    Write-Host "Git not found — downloading archive from GitHub..." -ForegroundColor Cyan
+    Write-Host "Git not found - downloading archive from GitHub..." -ForegroundColor Cyan
     $tmpZip = Join-Path $env:TEMP ("hikagent-" + [Guid]::NewGuid().ToString("N") + ".zip")
     $tmpExt = Join-Path $env:TEMP ("hikagent-ext-" + [Guid]::NewGuid().ToString("N"))
     try {
@@ -130,7 +130,7 @@ if (-not $uvExe -and (Test-Path (Join-Path $env:USERPROFILE ".local\bin\uv.exe")
 if (-not (Test-Path $venvPy)) {
   $realPy = Find-RealPython
   if (-not $realPy) {
-    Write-Host "Python 3.10+ not found — installing lightweight uv + Python 3.11 automatically..." -ForegroundColor Yellow
+    Write-Host "Python 3.10+ not found - installing lightweight uv + Python 3.11 automatically..." -ForegroundColor Yellow
     if (-not $uvExe) {
       Invoke-RestMethod "https://astral.sh/uv/install.ps1" | Invoke-Expression
       $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
@@ -204,7 +204,7 @@ if (-not $NoShortcut) {
   $sc.TargetPath = $cmdPath
   $sc.Arguments = "ui"
   $sc.WorkingDirectory = $InstallDir
-  $sc.Description = "Hikvision Monitor — Dashboard & AI Agent"
+  $sc.Description = "Hikvision Monitor - Dashboard & AI Agent"
   $sc.Save()
   Write-Host "Desktop shortcut -> $desktopLnk" -ForegroundColor Green
 }
