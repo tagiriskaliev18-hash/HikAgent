@@ -5,7 +5,7 @@ import random
 
 from PIL import Image, ImageDraw
 
-from hikagent.capture import list_archive_dates, load_run, run_capture
+from hikagent.capture import list_archive_dates, load_run, run_capture, save_live_frame_photo
 from hikagent.config import DEFAULT_CONFIG, load_config, mask_config, save_config
 
 
@@ -76,3 +76,9 @@ def test_run_capture_creates_dated_folder_and_reports(tmp_path: Path) -> None:
     assert len(dates) == 1
     assert dates[0]["date"] == rep["date"]
     assert load_run(tmp_path / "snaps", rep["date"], "morning")["summary"]["ok"] == 1
+
+    live_res = save_live_frame_photo(cfg, 1, _jpeg_bytes())
+    assert live_res["ok"] is True
+    assert Path(live_res["path"]).exists()
+    assert live_res["slot"] == "live"
+    assert (run_dir / "ch01_Gate.jpg").exists()

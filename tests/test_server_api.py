@@ -44,6 +44,21 @@ def test_server_endpoints_and_security(tmp_path: Path) -> None:
 
         r_trav = requests.get(f"{base}/snapshots/../../config.json", timeout=5)
         assert r_trav.status_code in (403, 404)
+
+        r_ico = requests.get(f"{base}/icon.ico", timeout=5)
+        assert r_ico.status_code == 200
+        assert len(r_ico.content) > 500
+
+        r_lf = requests.get(f"{base}/api/live-frame/1?stream=sub", timeout=5)
+        assert r_lf.status_code == 200
+        assert len(r_lf.content) > 500
+
+        r_live = requests.get(f"{base}/api/live/1?stream=sub&fps=5", stream=True, timeout=5)
+        assert r_live.status_code == 200
+        assert "multipart/x-mixed-replace" in r_live.headers.get("Content-Type", "")
+        chunk = next(r_live.iter_content(chunk_size=512))
+        assert b"--frame" in chunk
+        r_live.close()
     finally:
         srv.shutdown()
         srv.server_close()

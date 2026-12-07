@@ -231,6 +231,21 @@ body {
 }
 .btn-ghost { background: transparent; }
 .btn-xs { padding: 4px 9px; font-size: 12px; }
+.btn-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.03em;
+}
+.btn-live .dot-live { background: var(--muted); }
+.btn-live.is-active {
+  border-color: rgba(239, 68, 68, 0.75);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+}
+.btn-live.is-active .dot-live { background: #ef4444; }
 
 .demo-banner {
   display: flex;

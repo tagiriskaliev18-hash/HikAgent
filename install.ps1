@@ -201,19 +201,25 @@ if ($userPath -notlike "*$InstallDir*") {
   Write-Host "Added to User PATH -> $InstallDir" -ForegroundColor Green
 }
 
-# 6. Create Desktop shortcuts pointing DIRECTLY to $activePython (works even if AppLocker blocks .cmd under C:\Users)
+# 6. Create Desktop shortcuts pointing DIRECTLY to pythonw.exe / python.exe (AppLocker-safe, zero console flash for UI)
 if (-not $NoShortcut) {
   $desktopDir = [Environment]::GetFolderPath("Desktop")
   $sh = New-Object -ComObject WScript.Shell
+  $iconFile = Join-Path $InstallDir "web\icon.ico"
+
+  $pyDir = Split-Path -Parent $activePython
+  $pythonw = Join-Path $pyDir "pythonw.exe"
+  $uiTarget = if (Test-ExeWorks $pythonw @("-c", "import sys")) { $pythonw } else { $activePython }
 
   $uiLnk = Join-Path $desktopDir "Hikvision Monitor.lnk"
   $sc = $sh.CreateShortcut($uiLnk)
-  $sc.TargetPath = $activePython
+  $sc.TargetPath = $uiTarget
   $sc.Arguments = "`"$runnerPy`" ui"
   $sc.WorkingDirectory = $InstallDir
-  $sc.Description = "Hikvision Monitor - Camera Dashboard & AI Assistant"
+  $sc.Description = "Hikvision Monitor - Live Camera Dashboard & AI Assistant"
+  if (Test-Path -LiteralPath $iconFile) { $sc.IconLocation = "$iconFile,0" }
   $sc.Save()
-  Write-Host "Desktop shortcut -> $uiLnk" -ForegroundColor Green
+  Write-Host "Desktop shortcut -> $uiLnk (Target: $uiTarget)" -ForegroundColor Green
 
   $cliLnk = Join-Path $desktopDir "Hikvision CLI Chat.lnk"
   $sc2 = $sh.CreateShortcut($cliLnk)
@@ -221,24 +227,30 @@ if (-not $NoShortcut) {
   $sc2.Arguments = "`"$runnerPy`" cli"
   $sc2.WorkingDirectory = $InstallDir
   $sc2.Description = "Hikvision CLI Chat - Local AI Engineer"
+  if (Test-Path -LiteralPath $iconFile) { $sc2.IconLocation = "$iconFile,0" }
   $sc2.Save()
   Write-Host "Desktop shortcut -> $cliLnk" -ForegroundColor Green
 }
 
 # 7. Environment summary (Ollama & ffmpeg)
 $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
-Write-Host ("ffmpeg : " + $(if ($ff) { $ff.Source } else { "NOT FOUND (optional RTSP fallback; HTTP ISAPI snapshots work without it)" }))
+Write-Host ("ffmpeg : " + $(if ($ff) { $ff.Source } else { "NOT FOUND (optional; HTTP ISAPI live video & snapshots work without it)" }))
 try {
   $tags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
   $names = ($tags.models | ForEach-Object { $_.name }) -join ", "
   Write-Host "Ollama : ONLINE ($names)" -ForegroundColor Cyan
 } catch {
-  Write-Host "Ollama : OFFLINE (snapshots, dashboard & Windows alerts work without Ollama; install Ollama for AI chat)" -ForegroundColor Yellow
+  Write-Host "Ollama : OFFLINE (live video, snapshots, dashboard & Windows alerts work without Ollama)" -ForegroundColor Yellow
 }
 
-Write-Host "`nInstalled cleanly! Launch dashboard via Desktop shortcut 'Hikvision Monitor' or run:" -ForegroundColor Green
-Write-Host "  `"$activePython`" `"$runnerPy`" ui" -ForegroundColor Cyan
+$cfgFile = Join-Path $InstallDir "config.json"
+$hasExistingCfg = Test-Path -LiteralPath $cfgFile
 
-if (-not $SkipSetup) {
+Write-Host "`nInstalled cleanly! Double-click 'Hikvision Monitor' on your Desktop to open the dashboard." -ForegroundColor Green
+if ($hasExistingCfg) {
+  Write-Host "Existing config.json preserved -> $cfgFile" -ForegroundColor Cyan
+}
+
+if (-not $SkipSetup -and -not $hasExistingCfg) {
   & $activePython $runnerPy setup
 }

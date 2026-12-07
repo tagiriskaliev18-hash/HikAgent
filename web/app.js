@@ -7,6 +7,11 @@ const state = {
   selectedSlot: "morning",
   activeCam: null,
   chatHistory: [],
+  liveWall: false,
+  liveWallTimer: null,
+  liveWallSavedChannels: new Set(),
+  liveQuality: "sub",
+  modalSlot: "current",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -137,9 +142,16 @@ function renderCameraGrid() {
 
     const frame = document.createElement("div");
     frame.className = "cam-frame";
-    if (cam.image_url) {
+    if (cam.image_url || state.liveWall) {
       const img = document.createElement("img");
-      img.src = `${cam.image_url}?t=${encodeURIComponent(state.run?.timestamp || Date.now())}`;
+      img.dataset.camCh = String(cam.channel);
+      if (state.liveWall && cam.online !== false) {
+        const shouldSave = !state.liveWallSavedChannels.has(cam.channel);
+        if (shouldSave) state.liveWallSavedChannels.add(cam.channel);
+        img.src = `/api/live-frame/${cam.channel}?stream=sub&save=${shouldSave ? 1 : 0}&t=${Date.now()}`;
+      } else if (cam.image_url) {
+        img.src = `${cam.image_url}?t=${encodeURIComponent(state.run?.timestamp || Date.now())}`;
+      }
       img.alt = cam.name;
       img.loading = "lazy";
       frame.appendChild(img);
@@ -159,11 +171,11 @@ function renderCameraGrid() {
           <span class="cam-ch">CH ${String(cam.channel).padStart(2, "0")}</span>
           <span class="cam-name"></span>
         </div>
-        <span class="cam-status"><span class="dot ${statusDotClass(cam.status)}"></span>${statusLabel(cam.status)}</span>
+        <span class="cam-status"><span class="dot ${statusDotClass(cam.status)}"></span>${state.liveWall && cam.online !== false ? "LIVE" : statusLabel(cam.status)}</span>
       </div>
       <div class="cam-sub">
         <span class="${cam.issues?.length ? "cam-issue" : "mono"}"></span>
-        <span class="mono">${cam.captured_at || "--:--"}</span>
+        <span class="mono" data-cam-time="${cam.channel}">${state.liveWall ? "LIVE" : (cam.captured_at || "--:--")}</span>
       </div>
     `;
     scrim.querySelector(".cam-name").textContent = cam.name;
@@ -200,20 +212,120 @@ function updateModalContent(cam, slotLabel) {
   $("modalIssues").textContent = cam.issues?.length ? `Проблемы: ${cam.issues.join(" · ")}` : "Проблем не обнаружено.";
 }
 
+function stopLiveWall() {
+  state.liveWall = false;
+  if (state.liveWallTimer) {
+    clearTimeout(state.liveWallTimer);
+    state.liveWallTimer = null;
+  }
+  const btn = $("btnLiveWall");
+  if (btn) btn.classList.remove("is-active");
+}
+
+async function tickLiveWall() {
+  if (!state.liveWall) return;
+  const modalOpen = !$("camModal").classList.contains("hidden");
+  if (!modalOpen && !document.hidden) {
+    const imgs = Array.from(document.querySelectorAll("#cameraGrid img[data-cam-ch]"));
+    const batchSize = 3;
+    for (let i = 0; i < imgs.length && state.liveWall; i += batchSize) {
+      const batch = imgs.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(
+          (img) =>
+            new Promise((resolve) => {
+              const ch = Number(img.dataset.camCh);
+              const save = !state.liveWallSavedChannels.has(ch);
+              if (save) state.liveWallSavedChannels.add(ch);
+              const loader = new Image();
+              loader.onload = () => {
+                if (state.liveWall) {
+                  img.src = loader.src;
+                  const tEl = document.querySelector(`[data-cam-time="${ch}"]`);
+                  if (tEl) tEl.textContent = new Date().toTimeString().slice(0, 8);
+                }
+                resolve();
+              };
+              loader.onerror = () => resolve();
+              loader.src = `/api/live-frame/${ch}?stream=sub&save=${save ? 1 : 0}&t=${Date.now()}`;
+            })
+        )
+      );
+    }
+  }
+  if (state.liveWall) {
+    state.liveWallTimer = setTimeout(tickLiveWall, 900);
+  }
+}
+
+function toggleLiveWall() {
+  if (state.liveWall) {
+    stopLiveWall();
+    renderCameraGrid();
+    showToast("LIVE-режим остановлен — показаны сохранённые фото");
+    return;
+  }
+  state.liveWall = true;
+  state.liveWallSavedChannels.clear();
+  $("btnLiveWall").classList.add("is-active");
+  renderCameraGrid();
+  showToast("LIVE-режим включён — кадры обновляются, фото сохраняются в папку с сегодняшней датой");
+  state.liveWallTimer = setTimeout(tickLiveWall, 1000);
+}
+
+function stopModalStream() {
+  const img = $("modalImg");
+  if (state.modalSlot === "live" && img) {
+    img.src = "";
+  }
+  state.modalSlot = "current";
+  $("btnLiveQuality").classList.add("hidden");
+}
+
+function closeCamModal() {
+  stopModalStream();
+  $("camModal").classList.add("hidden");
+}
+
 function openCamModal(cam) {
+  stopModalStream();
   state.activeCam = cam;
-  document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mslot === "current");
-  });
-  updateModalContent(cam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
+  const startInLive = state.liveWall && cam.online !== false;
   $("camModal").classList.remove("hidden");
+  if (startInLive) {
+    switchModalSlot("live");
+  } else {
+    document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mslot === "current");
+    });
+    updateModalContent(cam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
+  }
 }
 
 async function switchModalSlot(mslot) {
   if (!state.activeCam) return;
+  if (state.modalSlot === "live" && mslot !== "live") {
+    $("modalImg").src = "";
+  }
+  state.modalSlot = mslot;
   document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.mslot === mslot);
   });
+  $("btnLiveQuality").classList.toggle("hidden", mslot !== "live");
+
+  if (mslot === "live") {
+    const ch = state.activeCam.channel;
+    const img = $("modalImg");
+    img.style.display = "block";
+    img.src = `/api/live/${ch}?stream=${state.liveQuality}&fps=6&save_photo=1&t=${Date.now()}`;
+    $("modalCh").textContent = `CH ${String(ch).padStart(2, "0")}`;
+    $("modalTitle").textContent = state.activeCam.name;
+    $("modalMeta").textContent =
+      `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${state.activeCam.ip || "—"} | Контрольное фото сохранено в snapshots/YYYY-MM-DD/live/`;
+    $("modalIssues").textContent = "Идёт живой поток. Нажмите «Снять фото в архив» в любой момент для дополнительного кадра.";
+    return;
+  }
+
   if (mslot === "current") {
     updateModalContent(state.activeCam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
     return;
@@ -385,7 +497,26 @@ async function openSettings() {
 
 function wireEvents() {
   document.querySelectorAll("[data-close]").forEach((el) => {
-    el.addEventListener("click", () => $(el.dataset.close).classList.add("hidden"));
+    el.addEventListener("click", () => {
+      if (el.dataset.close === "camModal") {
+        closeCamModal();
+      } else {
+        $(el.dataset.close).classList.add("hidden");
+      }
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("camModal").classList.contains("hidden")) {
+      closeCamModal();
+    }
+  });
+
+  $("btnLiveWall").addEventListener("click", toggleLiveWall);
+  $("btnLiveQuality").addEventListener("click", () => {
+    state.liveQuality = state.liveQuality === "sub" ? "main" : "sub";
+    $("btnLiveQuality").textContent = state.liveQuality.toUpperCase();
+    if (state.modalSlot === "live") switchModalSlot("live");
   });
 
   document.querySelectorAll("[data-filter]").forEach((btn) => {
@@ -406,12 +537,14 @@ function wireEvents() {
 
   document.querySelectorAll("[data-slot]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      stopLiveWall();
       document.querySelectorAll("[data-slot]").forEach((b) => b.classList.toggle("active", b === btn));
       loadRun($("dateSelect").value, btn.dataset.slot);
     });
   });
 
   $("dateSelect").addEventListener("change", (e) => {
+    stopLiveWall();
     loadRun(e.target.value, state.selectedSlot);
   });
 
@@ -453,18 +586,21 @@ function wireEvents() {
 
   $("btnRecaptureOne").addEventListener("click", async () => {
     if (!state.activeCam) return;
+    const wasLive = state.modalSlot === "live";
     const res = await api("/api/capture", {
       method: "POST",
-      body: JSON.stringify({ channel: state.activeCam.channel, slot: state.selectedSlot || "manual" }),
+      body: JSON.stringify({ channel: state.activeCam.channel, slot: "manual" }),
     });
     if (!res.ok) {
-      showToast(res.error || "Ошибка пересъёма");
+      showToast(res.error || "Ошибка сохранения фото");
       return;
     }
-    showToast(`Канал CH ${state.activeCam.channel} обновлён`);
-    await loadState(false);
-    const updated = (state.run?.cameras || []).find((c) => c.channel === state.activeCam.channel);
-    if (updated) openCamModal(updated);
+    showToast(`Фото CH ${state.activeCam.channel} сохранено в папку ${res.date}/manual`);
+    await loadState(true);
+    if (!wasLive) {
+      const updated = (state.run?.cameras || []).find((c) => c.channel === state.activeCam.channel);
+      if (updated) openCamModal(updated);
+    }
   });
 
   $("btnDiagCam").addEventListener("click", async () => {

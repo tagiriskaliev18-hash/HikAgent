@@ -312,6 +312,27 @@ def list_archive_dates(snapshots_dir: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def save_live_frame_photo(cfg: dict[str, Any], channel: int, frame_bytes: bytes) -> dict[str, Any]:
+    """Save a live-viewed JPEG frame into snapshots/YYYY-MM-DD/live/chXX_HHMMSS.jpg without touching morning/evening."""
+    now = dt.datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    ts_compact = now.strftime("%H%M%S")
+    snap_dir = resolve_snapshots_dir(cfg)
+    live_dir = snap_dir / date_str / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"ch{int(channel):02d}_{ts_compact}.jpg"
+    out_path = live_dir / fname
+    out_path.write_bytes(frame_bytes)
+    return {
+        "ok": True,
+        "date": date_str,
+        "slot": "live",
+        "path": str(out_path),
+        "url": f"/snapshots/{date_str}/live/{fname}",
+        "bytes": len(frame_bytes),
+    }
+
+
 def load_run(snapshots_dir: Path, date_str: str, slot: str) -> dict[str, Any] | None:
     if not _DATE_RE.match(date_str) or slot not in ("morning", "evening", "manual"):
         return None

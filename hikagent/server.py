@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from .agent import HikvisionAgent, list_ollama_models
-from .capture import list_archive_dates, load_run, run_capture
+from .capture import list_archive_dates, load_run, run_capture, save_live_frame_photo
 from .config import (
     BASE_DIR,
     is_nvr_configured,
@@ -167,6 +168,65 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             mime = _EXTRA_MIMES.get(candidate.suffix.lower()) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
             self._send_bytes(200, candidate.read_bytes(), mime)
 
+        def _stream_live_mjpeg(self, channel: int, stream: str, fps: float, save_photo: bool = False) -> None:
+            cfg = load_config(cfg_path)
+            if not is_nvr_configured(cfg):
+                snap_root = resolve_snapshots_dir(cfg)
+                rep = ensure_demo_archive(snap_root)
+                cam = next((c for c in rep.get("cameras", []) if int(c["channel"]) == channel), None)
+                if not cam or not cam.get("image_path"):
+                    self._send_json(404, {"ok": False, "error": "Demo camera not found"})
+                    return
+                raw = Path(cam["image_path"]).read_bytes()
+                ctype = "image/svg+xml" if str(cam["image_path"]).endswith(".svg") else "image/jpeg"
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    for _ in range(3):
+                        header = (
+                            f"--frame\r\nContent-Type: {ctype}\r\nContent-Length: {len(raw)}\r\n\r\n"
+                        ).encode("ascii")
+                        self.wfile.write(header + raw + b"\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.4)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
+                return
+
+            hv = HikvisionClient(cfg)
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            gen = hv.iter_mjpeg_frames(channel, stream=stream, target_fps=fps)
+            saved_once = False
+            try:
+                for frame in gen:
+                    if save_photo and not saved_once:
+                        try:
+                            save_live_frame_photo(cfg, channel, frame)
+                        except Exception:
+                            pass
+                        saved_once = True
+                    header = (
+                        f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n"
+                    ).encode("ascii")
+                    self.wfile.write(header + frame + b"\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -175,13 +235,64 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             if path == "/" or path == "/index.html":
                 self._serve_safe_file(resolved_web, "index.html")
                 return
-            if path in ("/styles.css", "/app.js") or path.startswith("/fonts/"):
+            if path in ("/styles.css", "/app.js", "/icon.ico") or path.startswith("/fonts/"):
                 self._serve_safe_file(resolved_web, path)
                 return
             if path.startswith("/snapshots/"):
                 cfg = load_config(cfg_path)
                 snap_root = resolve_snapshots_dir(cfg)
                 self._serve_safe_file(snap_root, path[len("/snapshots/"):])
+                return
+
+            if path.startswith("/api/live-frame/"):
+                ch_s = path[len("/api/live-frame/"):].strip("/")
+                if not ch_s.isdigit():
+                    self._send_json(400, {"ok": False, "error": "Invalid channel"})
+                    return
+                ch = int(ch_s)
+                stream = (qs.get("stream", ["sub"])[0]).strip().lower()
+                if stream not in ("sub", "main"):
+                    stream = "sub"
+                save_flag = (qs.get("save", ["0"])[0]).strip() in ("1", "true", "yes")
+                cfg = load_config(cfg_path)
+                if not is_nvr_configured(cfg):
+                    snap_root = resolve_snapshots_dir(cfg)
+                    rep = ensure_demo_archive(snap_root)
+                    cam = next((c for c in rep.get("cameras", []) if int(c["channel"]) == ch), None)
+                    if not cam or not cam.get("image_path"):
+                        self._send_json(404, {"ok": False, "error": "Demo camera not found"})
+                        return
+                    p = Path(cam["image_path"])
+                    ctype = "image/svg+xml" if p.suffix.lower() == ".svg" else "image/jpeg"
+                    self._send_bytes(200, p.read_bytes(), ctype)
+                    return
+                frame, err = HikvisionClient(cfg).fetch_live_jpeg(ch, stream=stream, timeout=6)
+                if not frame:
+                    self._send_json(502, {"ok": False, "error": err or "Live frame unavailable"})
+                    return
+                if save_flag:
+                    try:
+                        save_live_frame_photo(cfg, ch, frame)
+                    except Exception:
+                        pass
+                self._send_bytes(200, frame, "image/jpeg")
+                return
+
+            if path.startswith("/api/live/"):
+                ch_s = path[len("/api/live/"):].strip("/")
+                if not ch_s.isdigit():
+                    self._send_json(400, {"ok": False, "error": "Invalid channel"})
+                    return
+                ch = int(ch_s)
+                stream = (qs.get("stream", ["sub"])[0]).strip().lower()
+                if stream not in ("sub", "main"):
+                    stream = "sub"
+                save_photo = (qs.get("save_photo", ["1"])[0]).strip() in ("1", "true", "yes")
+                try:
+                    fps = float(qs.get("fps", ["6"])[0])
+                except ValueError:
+                    fps = 6.0
+                self._stream_live_mjpeg(ch, stream=stream, fps=max(1.0, min(fps, 15.0)), save_photo=save_photo)
                 return
 
             if path == "/api/state":

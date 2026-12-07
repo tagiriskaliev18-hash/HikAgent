@@ -424,6 +424,119 @@ class HikvisionClient:
                 "error": f"ISAPI: {isapi_err}; RTSP: {redact_secrets(str(exc), self.password)}",
             }
 
+    def fetch_live_jpeg(self, channel: int, stream: str = "sub", timeout: int = 5) -> tuple[bytes | None, str | None]:
+        """Fetch a single live JPEG frame directly into memory (for live wall & MJPEG stream)."""
+        if not self.host:
+            return None, "NVR host не задан"
+        primary = channel * 100 + (2 if stream == "sub" else 1)
+        secondary = channel * 100 + (1 if stream == "sub" else 2)
+        candidates: list[int] = []
+        for s in (primary, secondary, channel):
+            if s > 0 and s not in candidates:
+                candidates.append(s)
+
+        last_err = "ISAPI unavailable"
+        for sid in candidates:
+            try:
+                status, content = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
+                if status == 200 and content.startswith(b"\xff\xd8"):
+                    return content, None
+                last_err = f"HTTP {status} (ch {sid})"
+                if status == 401:
+                    break
+            except Exception as exc:
+                last_err = redact_secrets(str(exc), self.password)
+                break
+        return None, last_err
+
+    def iter_mjpeg_frames(self, channel: int, stream: str = "sub", target_fps: float = 5.0):
+        """Yield live JPEG frames via RTSP->MJPEG (if ffmpeg installed) or rapid ISAPI JPEG polling."""
+        sid = channel * 100 + (2 if stream == "sub" else 1)
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and self.host:
+            rtsp = self.rtsp_url(sid)
+            fps_int = max(2, min(int(round(target_fps)), 15))
+            cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-stimeout",
+                "6000000",
+                "-i",
+                rtsp,
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "6",
+                "-r",
+                str(fps_int),
+                "pipe:1",
+            ]
+            proc = None
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                buf = bytearray()
+                got_any = False
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read(16384)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        soi = buf.find(b"\xff\xd8")
+                        if soi < 0:
+                            buf.clear()
+                            break
+                        if soi > 0:
+                            del buf[:soi]
+                        eoi = buf.find(b"\xff\xd9", 2)
+                        if eoi < 0:
+                            break
+                        frame = bytes(buf[: eoi + 2])
+                        del buf[: eoi + 2]
+                        got_any = True
+                        yield frame
+                if got_any:
+                    return
+            except GeneratorExit:
+                return
+            except Exception:
+                pass
+            finally:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+        # Universal zero-dependency ISAPI JPEG loop (works everywhere without ffmpeg)
+        interval = 1.0 / max(0.5, min(target_fps, 8.0))
+        consecutive_errors = 0
+        while consecutive_errors < 5:
+            t0 = time.perf_counter()
+            frame, _ = self.fetch_live_jpeg(channel, stream=stream, timeout=5)
+            if frame:
+                consecutive_errors = 0
+                yield frame
+            else:
+                consecutive_errors += 1
+                time.sleep(0.4)
+                continue
+            elapsed = time.perf_counter() - t0
+            wait = interval - elapsed
+            if wait > 0:
+                time.sleep(wait)
+
     def diagnose_network(self, host: str | None = None, channel: int | None = None) -> dict[str, Any]:
         target_host = (host or self.host or "").strip()
         if not target_host:

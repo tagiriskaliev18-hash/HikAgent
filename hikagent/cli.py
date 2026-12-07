@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+import urllib.request
 import webbrowser
 from typing import Any
 
@@ -214,6 +215,54 @@ def _run_chat_loop(cfg: dict[str, Any]) -> int:
         history.append({"role": "assistant", "content": ans.get("reply", "")})
 
 
+def _is_our_server_running(host: str, port: int) -> bool:
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{host}:{port}/api/config", timeout=1.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _launch_ui_server(cfg: dict[str, Any], requested_port: int = 0, open_browser: bool = True) -> int:
+    host = "127.0.0.1"
+    base_port = int(requested_port or cfg.get("ui", {}).get("port") or 8787)
+
+    # If Hikvision Monitor is already running on base_port, simply focus/open browser without crashing
+    if _is_our_server_running(host, base_port):
+        url = f"http://{host}:{base_port}"
+        if open_browser:
+            webbrowser.open(url)
+        print(f"Hikvision Monitor уже запущен -> {url}")
+        return 0
+
+    srv = None
+    bound_port = base_port
+    for p in range(base_port, base_port + 8):
+        try:
+            srv = create_server(host=host, port=p)
+            bound_port = p
+            break
+        except OSError:
+            continue
+
+    if srv is None:
+        msg = f"Не удалось занять локальный порт {base_port}-{base_port + 7}."
+        (BASE_DIR / "ui.log").write_text(msg + "\n", encoding="utf-8")
+        print(msg, file=sys.stderr)
+        return 1
+
+    url = f"http://{host}:{bound_port}"
+    print(f"Hikvision Monitor запущен -> {url} (Ctrl+C для выхода)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.shutdown()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     ap = argparse.ArgumentParser(prog="hik-agent", description="Hikvision Monitor + Local Ollama AI Assistant")
@@ -247,18 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
 
     if cmd == "ui":
-        host = "127.0.0.1"
-        port = int(args.port or cfg.get("ui", {}).get("port") or 8787)
-        srv = create_server(host=host, port=port)
-        url = f"http://{host}:{port}"
-        print(f"Hikvision Monitor запущен -> {url} (Ctrl+C для выхода)")
-        if not getattr(args, "no_browser", False):
-            webbrowser.open(url)
-        try:
-            srv.serve_forever()
-        except KeyboardInterrupt:
-            srv.shutdown()
-        return 0
+        return _launch_ui_server(cfg, requested_port=int(args.port or 0), open_browser=not getattr(args, "no_browser", False))
 
     if cmd in ("cli", "chat"):
         return _run_chat_loop(cfg)
