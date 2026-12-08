@@ -406,8 +406,9 @@ def _probe_rtsp_describe(host: str, port: int, username: str, password: str, str
 class LocalToolExecutor:
     """Executes local file, PowerShell, Hikvision NVR & server tools safely inside work_dir."""
 
-    def __init__(self, work_dir: Path):
+    def __init__(self, work_dir: Path, local_llm: bool = False):
         self.work_dir = work_dir.resolve()
+        self.local_llm = bool(local_llm)
         if str(self.work_dir) not in sys.path:
             sys.path.insert(0, str(self.work_dir))
 
@@ -549,6 +550,116 @@ class LocalToolExecutor:
         fp.write_text(content, encoding="utf-8")
         return json.dumps({"ok": True, "path": path, "backup": bak, "bytes": len(content.encode("utf-8"))}, ensure_ascii=False)
 
+    def tool_upsert_nvr(
+        self,
+        name: str,
+        host: str,
+        username: str = "admin",
+        password: str = "",
+        port: int = 80,
+        rtsp_port: int = 554,
+        use_https: bool = False,
+        nvr_id: str = "",
+    ) -> str:
+        """Add or update an NVR entry in config.json (password writes allowed ONLY for 100% local LLM)."""
+        if not self.local_llm and password:
+            return json.dumps(
+                {"ok": False, "error": "Запись пароля через облачную модель заблокирована для безопасности. Используйте локальную Ollama или веб-интерфейс."},
+                ensure_ascii=False,
+            )
+        host = str(host or "").strip()
+        if not host:
+            return json.dumps({"ok": False, "error": "Не указан IP/хост регистратора"}, ensure_ascii=False)
+
+        cfg_path = self.work_dir / "config.json"
+        bak = _backup_file(self.work_dir, cfg_path)
+        try:
+            from hikagent.config import load_config, normalize_nvr, save_config
+            cfg = load_config(cfg_path)
+            nvrs = list(cfg.get("nvrs") or [])
+            idx_found = None
+            for i, item in enumerate(nvrs):
+                if (nvr_id and item.get("id") == nvr_id) or item.get("host") == host or (name and item.get("name") == name):
+                    idx_found = i
+                    break
+            existing = nvrs[idx_found] if idx_found is not None else {}
+            other_ids = {x["id"] for i, x in enumerate(nvrs) if i != idx_found}
+            merged = dict(existing)
+            merged.update(
+                {
+                    "id": existing.get("id") or nvr_id or "",
+                    "name": (name or existing.get("name") or f"Регистратор {len(nvrs) + 1}").strip(),
+                    "host": host,
+                    "port": int(port or (443 if use_https else 80)),
+                    "rtsp_port": int(rtsp_port or 554),
+                    "use_https": bool(use_https),
+                    "username": (username or existing.get("username") or "admin").strip(),
+                    "password": password if password else str(existing.get("password") or ""),
+                }
+            )
+            norm = normalize_nvr(merged, index=(idx_found + 1 if idx_found is not None else len(nvrs) + 1), existing_ids=other_ids)
+            if idx_found is not None:
+                norm["id"] = existing["id"]
+                nvrs[idx_found] = norm
+            else:
+                nvrs.append(norm)
+            cfg["nvrs"] = nvrs
+            save_config(cfg, cfg_path)
+        except Exception:
+            # Fallback if hikagent package is not yet installed in work_dir
+            cfg = _load_json_safe(cfg_path)
+            nvrs = [x for x in (cfg.get("nvrs") or []) if isinstance(x, dict)]
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (nvr_id or name or host).lower()).strip("-") or f"nvr-{len(nvrs)+1}"
+            idx_found = next((i for i, x in enumerate(nvrs) if x.get("host") == host or x.get("id") == slug), None)
+            existing = nvrs[idx_found] if idx_found is not None else {}
+            norm = {
+                "id": existing.get("id") or slug,
+                "name": (name or existing.get("name") or f"Регистратор {len(nvrs)+1}").strip(),
+                "host": host,
+                "port": int(port or (443 if use_https else 80)),
+                "rtsp_port": int(rtsp_port or 554),
+                "service_port": int(existing.get("service_port") or 8000),
+                "use_https": bool(use_https),
+                "username": (username or existing.get("username") or "admin").strip(),
+                "password": password if password else str(existing.get("password") or ""),
+                "channel_count_hint": int(existing.get("channel_count_hint") or 0),
+                "snapshot_stream": str(existing.get("snapshot_stream") or "main"),
+                "channel_overrides": dict(existing.get("channel_overrides") or {}),
+            }
+            if idx_found is not None:
+                nvrs[idx_found] = norm
+            else:
+                nvrs.append(norm)
+            cfg["nvrs"] = nvrs
+            _save_json_safe(cfg_path, cfg)
+
+        # Invalidate stale cached report for this NVR
+        snap_dir = self.work_dir / "snapshots"
+        mf = snap_dir / "latest_multi.json"
+        if mf.is_file():
+            try:
+                mdata = json.loads(mf.read_text(encoding="utf-8"))
+                if isinstance(mdata, dict) and norm["id"] in mdata:
+                    mdata.pop(norm["id"], None)
+                    mf.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+        return json.dumps(
+            {
+                "ok": True,
+                "nvr_id": norm["id"],
+                "name": norm["name"],
+                "host": norm["host"],
+                "port": norm["port"],
+                "use_https": norm["use_https"],
+                "username": norm["username"],
+                "password_saved": bool(norm.get("password")),
+                "backup": bak,
+            },
+            ensure_ascii=False,
+        )
+
     def tool_update_nvr_setting(self, nvr_id: str, updates: dict[str, Any]) -> str:
         cfg_path = self.work_dir / "config.json"
         cfg = _load_json_safe(cfg_path)
@@ -556,6 +667,8 @@ class LocalToolExecutor:
         if not isinstance(nvrs, list) or not nvrs:
             return json.dumps({"ok": False, "error": "В config.json нет настроенных регистраторов."}, ensure_ascii=False)
         allowed = {"name", "host", "port", "rtsp_port", "service_port", "use_https", "username", "snapshot_stream", "channel_count_hint", "channel_overrides"}
+        if self.local_llm:
+            allowed.add("password")
         target_nvr = None
         for n in nvrs:
             if isinstance(n, dict) and (str(n.get("id")) == nvr_id or str(n.get("host")) == nvr_id or str(n.get("name")) == nvr_id):
@@ -574,7 +687,7 @@ class LocalToolExecutor:
                     if isinstance(ov_val, dict):
                         old_entry = dict(cur_ov.get(str(ch_k)) or {})
                         for ok_k, ok_v in ov_val.items():
-                            if ok_k != "password":
+                            if ok_k != "password" or self.local_llm:
                                 old_entry[ok_k] = ok_v
                         cur_ov[str(ch_k)] = old_entry
                 target_nvr["channel_overrides"] = cur_ov
@@ -904,6 +1017,17 @@ class LocalToolExecutor:
                 )
             if name == "write_file":
                 return self.tool_write_file(path=str(args.get("path") or ""), content=str(args.get("content") or ""))
+            if name == "upsert_nvr":
+                return self.tool_upsert_nvr(
+                    name=str(args.get("name") or ""),
+                    host=str(args.get("host") or ""),
+                    username=str(args.get("username") or "admin"),
+                    password=str(args.get("password") or ""),
+                    port=int(args.get("port") or (443 if args.get("use_https") else 80)),
+                    rtsp_port=int(args.get("rtsp_port") or 554),
+                    use_https=bool(args.get("use_https", False)),
+                    nvr_id=str(args.get("nvr_id") or ""),
+                )
             if name == "update_nvr_setting":
                 return self.tool_update_nvr_setting(nvr_id=str(args.get("nvr_id") or ""), updates=dict(args.get("updates") or {}))
             if name == "probe_nvr_auth":
@@ -1006,6 +1130,24 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "nvr_id": {"type": "string", "description": "Необязательный ID NVR, чьи логин/пароль попробовать."},
             },
             "required": ["ip"],
+        },
+    },
+    {
+        "name": "upsert_nvr",
+        "description": "Добавить новый или обновить существующий регистратор Hikvision NVR в config.json (название, IP, HTTP/HTTPS, порт, логин и пароль — запись пароля работает в 100% локальном режиме Ollama).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Название регистратора (например Основной, Коридоры)."},
+                "host": {"type": "string", "description": "IP-адрес или хост NVR."},
+                "username": {"type": "string", "description": "Логин NVR (обычно admin или viewer)."},
+                "password": {"type": "string", "description": "Пароль NVR (передан пользователем локально)."},
+                "port": {"type": "integer", "description": "HTTP или HTTPS порт (по умолчанию 80)."},
+                "rtsp_port": {"type": "integer", "description": "RTSP порт (по умолчанию 554)."},
+                "use_https": {"type": "boolean", "description": "false для HTTP (порт 80), true для HTTPS (443)."},
+                "nvr_id": {"type": "string", "description": "Необязательный ID существующего регистратора для обновления."},
+            },
+            "required": ["host"],
         },
     },
     {
@@ -1474,6 +1616,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dir", default="", help="Путь к папке HikAgent")
     ap.add_argument("--setup", action="store_true", help="Перенастроить провайдера/ключ/модель API")
     ap.add_argument("--auto", action="store_true", help="Сразу запустить полную авто-диагностику и починку")
+    ap.add_argument("--chat", action="store_true", help="Сразу открыть прямой чат с моделью без меню выбора")
     ap.add_argument("--ask", nargs="+", help="Выполнить одну конкретную задачу и выйти")
     args = ap.parse_args(argv)
 
@@ -1507,8 +1650,15 @@ def main(argv: list[str] | None = None) -> int:
         _save_json_safe(cfg_path, fcfg)
 
     llm = StdlibLLMClient(fcfg, on_insecure_ssl_fallback=_persist_insecure)
-    tools = LocalToolExecutor(work_dir)
+    is_local_model = _is_local_url(llm.api_base)
+    tools = LocalToolExecutor(work_dir, local_llm=is_local_model)
     banner = build_local_context_banner(work_dir)
+    if is_local_model:
+        banner += (
+            "\nРежим: 100% ЛОКАЛЬНАЯ МОДЕЛЬ (данные не покидают этот ПК). "
+            "Если пользователь пришлёт IP, логины и пароли регистраторов/камер — сразу сохрани их через upsert_nvr / update_nvr_setting, "
+            "проверь каждый NVR через probe_nvr_auth, почини проблемы и перезапусти сервер через restart_hikagent_ui."
+        )
     print(banner)
     print(f"Активная модель: {llm.model} ({llm.protocol} -> {llm.api_base})\n")
 
@@ -1520,6 +1670,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.auto:
         run_agent_turn(llm, tools, history, AUTO_FIX_TASK, banner)
+    elif args.chat:
+        print("Чат с локальным ИИ-инженером открыт (данные никуда не уходят).")
+        print("Скиньте сюда IP, логины и пароли регистраторов (или введите /auto) — настрою всё сам.")
     else:
         print("Выберите режим запуска:")
         print("  [1] Авто-диагностика и починка всего прямо сейчас (рекомендуется)")
@@ -1529,6 +1682,7 @@ def main(argv: list[str] | None = None) -> int:
         if mode == "3":
             fcfg = interactive_setup_api(work_dir)
             llm = StdlibLLMClient(fcfg, on_insecure_ssl_fallback=_persist_insecure)
+            tools.local_llm = _is_local_url(llm.api_base)
             mode = input("Запустить авто-починку сейчас? (y/n) [y]: ").strip().lower()
             if mode in ("", "y", "yes", "д", "да"):
                 run_agent_turn(llm, tools, history, AUTO_FIX_TASK, banner)

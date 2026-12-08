@@ -68,13 +68,25 @@ def test_secret_redaction_and_safe_editing(tmp_path: Path) -> None:
     assert (ws / edited["backup"]).is_file()
     assert (ws / "hikagent" / "sample.py").read_text(encoding="utf-8") == "VALUE = 42\n"
 
-    # 4. update_nvr_setting preserves real password on disk
+    # 4. update_nvr_setting preserves real password on disk when cloud LLM (local_llm=False)
     upd = json.loads(tools.tool_update_nvr_setting("nvr-main", {"port": 8080, "password": "HACKED"}))
     assert upd["ok"] is True
     assert upd["changed"] == ["port"]
     disk_cfg = json.loads((ws / "config.json").read_text(encoding="utf-8"))
     assert disk_cfg["nvrs"][0]["port"] == 8080
     assert disk_cfg["nvrs"][0]["password"] == "SuperSecretNvrPass!99"
+
+    # 5. upsert_nvr blocks password write on cloud LLM, allows full setup on 100% local LLM
+    cloud_block = json.loads(tools.tool_upsert_nvr(name="Коридоры", host="192.168.1.99", username="viewer", password="LocalOnlyPass"))
+    assert cloud_block["ok"] is False
+
+    local_tools = fixer.LocalToolExecutor(ws, local_llm=True)
+    local_ok = json.loads(local_tools.tool_upsert_nvr(name="Коридоры", host="192.168.1.99", username="viewer", password="LocalOnlyPass"))
+    assert local_ok["ok"] is True
+    assert local_ok["password_saved"] is True
+    disk_cfg2 = json.loads((ws / "config.json").read_text(encoding="utf-8"))
+    assert len(disk_cfg2["nvrs"]) == 2
+    assert disk_cfg2["nvrs"][1]["password"] == "LocalOnlyPass"
 
 
 def test_probe_nvr_auth_reports_session_login_without_leaking_password(tmp_path: Path) -> None:

@@ -360,7 +360,7 @@ if (-not $NoShortcut) {
   $lnkPath = Join-Path $desktopDir "Hikvision Local AI.lnk"
   $sc = $sh.CreateShortcut($lnkPath)
   $sc.TargetPath = $activePython
-  $sc.Arguments = "`"$fixerPy`""
+  $sc.Arguments = "`"$fixerPy`" --chat"
   $sc.WorkingDirectory = $InstallDir
   $sc.Description = "Hikvision Local AI Engineer (100% Offline Ollama)"
   if (Test-Path -LiteralPath $iconFile) { $sc.IconLocation = "$iconFile,0" }
@@ -383,7 +383,7 @@ if (Test-Path -LiteralPath $runPy) {
   Write-Host "Hikvision Monitor UI restarted -> http://127.0.0.1:8787/?v=2.1 (Model: $Model)" -ForegroundColor Green
 }
 
-Write-Host "`n=== Local AI Ready! Launching autonomous local engineer ($Model)... ===" -ForegroundColor Cyan
+Write-Host "`n=== Local AI Ready! Opening direct chat with $Model (100% local, zero cloud)... ===" -ForegroundColor Cyan
 if (-not $NoLaunch) {
-  & $activePython $fixerPy --dir $InstallDir
+  & $activePython $fixerPy --dir $InstallDir --chat
 }
