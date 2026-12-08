@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Hikvision Monitor — Live-камеры и Снимки</title>
-  <link rel="icon" href="/icon.ico?v=2.3" />
-  <link rel="stylesheet" href="/styles.css?v=2.3" />
+  <link rel="icon" href="/icon.ico?v=3.0" />
+  <link rel="stylesheet" href="/styles.css?v=3.0" />
 </head>
 <body>
   <header class="topbar">
@@ -173,6 +173,7 @@
 
       <div class="modal-media">
         <img id="modalImg" src="" alt="Изображение камеры" />
+        <canvas id="modalCanvas" class="modal-video hidden"></canvas>
       </div>
 
       <div class="modal-meta mono" id="modalMeta"></div>
@@ -346,6 +347,6 @@
   </div>
 
   <div id="toastBar" class="toast-bar hidden"></div>
-  <script src="/app.js?v=2.3"></script>
+  <script src="/app.js?v=3.0"></script>
 </body>
 </html>

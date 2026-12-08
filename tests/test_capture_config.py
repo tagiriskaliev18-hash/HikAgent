@@ -110,3 +110,29 @@ def test_run_capture_creates_multi_nvr_dated_folder_and_live_photos(tmp_path: Pa
     assert live_rep is not None
     assert live_rep["summary"]["total"] == 1
     assert live_rep["cameras"][0]["name"] == "Gate"
+
+
+def test_clean_desktop_snapshots_dir_contains_only_jpg_files(tmp_path: Path) -> None:
+    """When storage.meta_dir is set, snapshots_dir must contain ONLY .jpg files (zero .json or .md)."""
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg["nvrs"] = [{"id": "office", "name": "Офис", "host": "192.168.1.64", "password": "secret", "username": "admin"}]
+    snaps = tmp_path / "Desktop_Snimki"
+    meta = tmp_path / ".meta"
+    cfg["storage"]["snapshots_dir"] = str(snaps)
+    cfg["storage"]["meta_dir"] = str(meta)
+    cfg["notifications"]["windows_toast"] = False
+
+    rep = run_capture(cfg, slot="morning", notify=False, client=_FakeHikvision())
+    assert rep["ok"] is True
+    save_live_frame_photo(cfg, 1, _jpeg_bytes(), nvr_id="office", camera_name="Gate")
+
+    all_snap_files = [p for p in snaps.rglob("*") if p.is_file()]
+    assert len(all_snap_files) >= 2
+    assert all(p.suffix.lower() == ".jpg" for p in all_snap_files), f"Non-JPG files found in snapshots_dir: {all_snap_files}"
+
+    # Reports and archive listing still work seamlessly via meta_dir
+    assert (meta / "latest_multi.json").is_file()
+    dates = list_archive_dates(meta)
+    assert len(dates) == 1
+    assert load_run(meta, rep["date"], "morning", nvr_id="office")["summary"]["ok"] == 1
+    assert load_run(meta, rep["date"], "live", nvr_id="office")["summary"]["total"] == 1

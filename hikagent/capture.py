@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .analyzer import analyze_image
-from .config import cfg_for_nvr, get_nvr_by_id, get_nvrs, is_nvr_configured, resolve_snapshots_dir
+from .config import cfg_for_nvr, get_nvr_by_id, get_nvrs, is_nvr_configured, resolve_meta_dir, resolve_snapshots_dir
 from .hikvision import HikvisionClient
 from .notifier import send_windows_toast
 
@@ -112,8 +112,11 @@ def _run_capture_single(
     nvr_id = nvr["id"]
     nvr_name = nvr["name"]
     snapshots_dir = resolve_snapshots_dir(cfg)
+    meta_dir = resolve_meta_dir(cfg)
     run_dir = snapshots_dir / date_str / nvr_id / chosen_slot
+    meta_run_dir = meta_dir / date_str / nvr_id / chosen_slot
     run_dir.mkdir(parents=True, exist_ok=True)
+    meta_run_dir.mkdir(parents=True, exist_ok=True)
 
     hv = client or HikvisionClient(cfg_for_nvr(cfg, nvr))
     dev_info = hv.get_device_info()
@@ -137,8 +140,8 @@ def _run_capture_single(
             "cameras": [],
             "summary": {"total": 0, "ok": 0, "warning": 0, "offline": 0},
         }
-        (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        (run_dir / "report.md").write_text(_render_report_md(report), encoding="utf-8")
+        (meta_run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        (meta_run_dir / "report.md").write_text(_render_report_md(report), encoding="utf-8")
         return report
 
     channels = ch_res.get("channels", [])
@@ -147,7 +150,7 @@ def _run_capture_single(
         channels = [c for c in channels if c["channel"] in wanted]
 
     existing_by_ch: dict[int, dict[str, Any]] = {}
-    report_path = run_dir / "report.json"
+    report_path = meta_run_dir / "report.json"
     if channels_filter and report_path.exists():
         try:
             old_rep = json.loads(report_path.read_text(encoding="utf-8"))
@@ -269,7 +272,7 @@ def _run_capture_single(
         },
     }
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    (run_dir / "report.md").write_text(_render_report_md(report), encoding="utf-8")
+    (meta_run_dir / "report.md").write_text(_render_report_md(report), encoding="utf-8")
     return report
 
 
@@ -303,10 +306,12 @@ def run_capture(
     date_str = now.strftime("%Y-%m-%d")
     chosen_slot = slot or infer_slot(now)
     snapshots_dir = resolve_snapshots_dir(cfg)
+    meta_dir = resolve_meta_dir(cfg)
     snapshots_dir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
 
     per_nvr_reports: dict[str, dict[str, Any]] = {}
-    latest_multi_path = snapshots_dir / "latest_multi.json"
+    latest_multi_path = meta_dir / "latest_multi.json"
     if latest_multi_path.exists():
         try:
             old = json.loads(latest_multi_path.read_text(encoding="utf-8"))
@@ -348,10 +353,12 @@ def run_capture(
 
     latest_multi_path.write_text(json.dumps(per_nvr_reports, ensure_ascii=False, indent=2), encoding="utf-8")
     if primary_rep:
-        (snapshots_dir / "latest_status.json").write_text(json.dumps(primary_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+        (meta_dir / "latest_status.json").write_text(json.dumps(primary_rep, ensure_ascii=False, indent=2), encoding="utf-8")
 
     keep_days = int(cfg.get("storage", {}).get("keep_days") or 60)
     prune_old_snapshots(snapshots_dir, keep_days)
+    if meta_dir.resolve() != snapshots_dir.resolve():
+        prune_old_snapshots(meta_dir, keep_days)
 
     if notify and cfg.get("notifications", {}).get("windows_toast", True):
         if alert_lines:
@@ -407,16 +414,19 @@ def save_live_frame_photo(
     date_str = now.strftime("%Y-%m-%d")
     ts_compact = now.strftime("%H%M%S")
     snap_dir = resolve_snapshots_dir(cfg)
+    meta_dir = resolve_meta_dir(cfg)
     live_dir = snap_dir / date_str / nid / "live"
+    meta_live_dir = meta_dir / date_str / nid / "live"
     live_dir.mkdir(parents=True, exist_ok=True)
+    meta_live_dir.mkdir(parents=True, exist_ok=True)
     ch_num = int(channel)
     fname = f"ch{ch_num:02d}_{ts_compact}.jpg"
     out_path = live_dir / fname
     out_path.write_bytes(frame_bytes)
     rel_url = f"/snapshots/{date_str}/{nid}/live/{fname}"
 
-    # Also maintain live/report.json so live photos show up cleanly in the Snapshots section under 'Live-фото'
-    rep_path = live_dir / "report.json"
+    # Also maintain live/report.json in meta_dir so live photos show up cleanly in UI without cluttering snapshots_dir
+    rep_path = meta_live_dir / "report.json"
     analysis = analyze_image(out_path, thresholds=cfg.get("analysis", {}))
     with _LIVE_REPORT_LOCK:
         rep: dict[str, Any] = {

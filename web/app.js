@@ -1,3 +1,5 @@
+const HAS_WEBCODECS = typeof window.VideoDecoder === "function" && typeof window.EncodedVideoChunk === "function";
+
 const state = {
   section: "live", // "live" | "snapshots"
   activeNvr: "all",
@@ -7,6 +9,12 @@ const state = {
   liveTimer: null,
   liveGen: 0,
   liveBackoffUntil: new Map(),
+  liveMuxAbort: null,
+  liveDecoders: new Map(),
+  liveRtspActiveKeys: new Set(),
+  liveRtspFallbackKeys: new Set(),
+  modalMuxAbort: null,
+  modalDecoder: null,
   liveQuality: "sub",
   liveFilter: "all",
   liveSavedKeys: new Set(),
@@ -186,15 +194,22 @@ function buildCameraCard(cam, isLiveSection) {
       img.dataset.camCh = String(cam.channel);
       img.dataset.camIp = cam.ip || "";
       img.dataset.camName = cam.name || "";
-      if (state.liveRunning && cam.online !== false) {
-        const shouldSave = !state.liveSavedKeys.has(key);
-        if (shouldSave) state.liveSavedKeys.add(key);
-        img.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&save=${shouldSave ? 1 : 0}&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
-      } else if (cam.image_url) {
+      if (cam.image_url) {
         img.src = `${cam.image_url}?t=${encodeURIComponent(state.run?.timestamp || Date.now())}`;
+      } else if (state.liveRunning && cam.online !== false) {
+        img.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&save=0&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
       }
       img.alt = cam.name;
       frame.appendChild(img);
+
+      if (HAS_WEBCODECS && cam.online !== false && !state.data?.demo_mode) {
+        const cvs = document.createElement("canvas");
+        cvs.className = "cam-video hidden";
+        cvs.dataset.videoKey = key;
+        cvs.dataset.nvrId = nvrId;
+        cvs.dataset.camCh = String(cam.channel);
+        frame.appendChild(cvs);
+      }
     } else {
       const ph = document.createElement("div");
       ph.className = "cam-placeholder";
@@ -288,24 +303,280 @@ function renderSnapGrid() {
   for (const cam of cams) grid.appendChild(buildCameraCard(cam, false));
 }
 
+function stopRtspMuxWall() {
+  if (state.liveMuxAbort) {
+    try { state.liveMuxAbort.abort(); } catch {}
+    state.liveMuxAbort = null;
+  }
+  for (const dec of state.liveDecoders.values()) {
+    try { if (dec && dec.state !== "closed") dec.close(); } catch {}
+  }
+  state.liveDecoders.clear();
+  state.liveRtspActiveKeys.clear();
+  state.liveRtspFallbackKeys.clear();
+}
+
 function clearLiveTimer() {
   state.liveGen += 1;
+  stopRtspMuxWall();
   if (state.liveTimer) {
     clearTimeout(state.liveTimer);
     state.liveTimer = null;
   }
 }
 
-function isImgVisibleInViewport(img) {
-  const r = img.getBoundingClientRect();
+function isImgVisibleInViewport(el) {
+  const r = el.getBoundingClientRect();
   return r.bottom > -80 && r.top < window.innerHeight + 160 && r.width > 0;
+}
+
+function drawVideoFrameToCanvas(canvas, vframe) {
+  const w = vframe.displayWidth || vframe.codedWidth || 640;
+  const h = vframe.displayHeight || vframe.codedHeight || 360;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (ctx) ctx.drawImage(vframe, 0, 0, w, h);
+  if (canvas.classList.contains("hidden")) canvas.classList.remove("hidden");
+}
+
+async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCreated, onTargetFallback) {
+  if (!targets.length || !HAS_WEBCODECS) return;
+  const camsArg = targets.map((t) => `${t.nvrId}:${t.channel}`).join(",");
+  const url = `/api/live-mux?cams=${encodeURIComponent(camsArg)}&stream=${encodeURIComponent(streamQuality)}&t=${Date.now()}`;
+
+  const slots = targets.map((t) => ({
+    ...t,
+    decoder: null,
+    configured: false,
+    gotKey: false,
+    failed: false,
+    errCount: 0,
+    pendingChunks: [],
+    framesInSec: 0,
+    fpsWindowStart: performance.now(),
+    configuring: false,
+  }));
+
+  const decodeChunkOnSlot = (slot, isKey, tsMs, bytes) => {
+    if (!slot.configured || !slot.decoder || slot.decoder.state !== "configured") return;
+    if (!slot.gotKey) {
+      if (!isKey) return;
+      slot.gotKey = true;
+    }
+    if (!isKey && slot.decoder.decodeQueueSize > 4) return;
+    try {
+      slot.decoder.decode(
+        new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: tsMs * 1000,
+          data: bytes,
+        })
+      );
+    } catch {
+      slot.gotKey = false;
+    }
+  };
+
+  const failSlot = (slot) => {
+    if (slot.failed) return;
+    slot.failed = true;
+    try { if (slot.decoder && slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
+    slot.decoder = null;
+    if (typeof onTargetFallback === "function") onTargetFallback(slot);
+  };
+
+  const configureSlot = async (slot, cfgObj) => {
+    if (slot.failed || slot.configuring || abortCtrl.signal.aborted) return;
+    slot.configuring = true;
+    try {
+      const rawCodec = (cfgObj.raw_codec || "h264").toLowerCase();
+      const candidates = rawCodec === "h265"
+        ? [
+            { codec: cfgObj.codec || "hev1.1.6.L93.B0", optimizeForLatency: true, hevc: { format: "annexb" } },
+            { codec: "hvc1.1.6.L93.B0", optimizeForLatency: true, hevc: { format: "annexb" } },
+          ]
+        : [
+            { codec: cfgObj.codec || "avc1.42e01e", optimizeForLatency: true, avc: { format: "annexb" } },
+            { codec: "avc1.4d001f", optimizeForLatency: true, avc: { format: "annexb" } },
+            { codec: "avc1.640028", optimizeForLatency: true, avc: { format: "annexb" } },
+          ];
+      let chosenCfg = null;
+      for (const cand of candidates) {
+        try {
+          const sup = await VideoDecoder.isConfigSupported(cand);
+          if (sup && sup.supported) {
+            chosenCfg = cand;
+            break;
+          }
+        } catch {}
+      }
+      if (!chosenCfg || abortCtrl.signal.aborted) {
+        failSlot(slot);
+        return;
+      }
+      if (slot.decoder && slot.decoder.state !== "closed") {
+        try { slot.decoder.close(); } catch {}
+      }
+      const dec = new VideoDecoder({
+        output: (vframe) => {
+          try {
+            if (!abortCtrl.signal.aborted && slot.canvas && slot.canvas.isConnected) {
+              drawVideoFrameToCanvas(slot.canvas, vframe);
+              slot.errCount = 0;
+              slot.framesInSec += 1;
+              const now = performance.now();
+              if (now - slot.fpsWindowStart >= 1000) {
+                const fps = Math.round((slot.framesInSec * 1000) / (now - slot.fpsWindowStart));
+                slot.framesInSec = 0;
+                slot.fpsWindowStart = now;
+                if (slot.timeEl) slot.timeEl.textContent = `RTSP ${fps} FPS`;
+              } else if (slot.timeEl && !slot.timeEl.textContent.startsWith("RTSP ")) {
+                slot.timeEl.textContent = "RTSP LIVE";
+              }
+            }
+          } finally {
+            vframe.close();
+          }
+        },
+        error: () => {
+          slot.errCount += 1;
+          slot.gotKey = false;
+          if (slot.errCount >= 3) {
+            failSlot(slot);
+          } else {
+            // Recreate decoder cleanly and resync on next keyframe
+            slot.configured = false;
+            try { if (slot.decoder && slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
+            slot.decoder = null;
+            configureSlot(slot, cfgObj);
+          }
+        },
+      });
+      dec.configure(chosenCfg);
+      slot.decoder = dec;
+      slot.configured = true;
+      slot.gotKey = false;
+      if (typeof onDecoderCreated === "function") onDecoderCreated(slot.key, dec);
+      if (slot.pendingChunks.length) {
+        const queued = slot.pendingChunks.splice(0);
+        for (const q of queued) decodeChunkOnSlot(slot, q.isKey, q.tsMs, q.bytes);
+      }
+    } catch {
+      failSlot(slot);
+    } finally {
+      slot.configuring = false;
+    }
+  };
+
+  try {
+    const resp = await fetch(url, { signal: abortCtrl.signal, cache: "no-store" });
+    if (!resp.ok || !resp.body) {
+      slots.forEach(failSlot);
+      return;
+    }
+    const reader = resp.body.getReader();
+    let buf = new Uint8Array(0);
+
+    while (!abortCtrl.signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+
+      const merged = new Uint8Array(buf.length + value.byteLength);
+      merged.set(buf, 0);
+      merged.set(value, buf.length);
+      buf = merged;
+
+      let off = 0;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      while (buf.length - off >= 12) {
+        const msgType = buf[off];
+        const camIdx = buf[off + 1];
+        const flags = dv.getUint16(off + 2, false);
+        const tsMs = dv.getUint32(off + 4, false);
+        const plen = dv.getUint32(off + 8, false);
+        if (buf.length - off < 12 + plen) break;
+
+        const payload = buf.subarray(off + 12, off + 12 + plen);
+        off += 12 + plen;
+
+        const slot = slots[camIdx];
+        if (!slot || slot.failed) continue;
+
+        if (msgType === 1) {
+          try {
+            const cfgObj = JSON.parse(new TextDecoder().decode(payload));
+            configureSlot(slot, cfgObj);
+          } catch {}
+        } else if (msgType === 2) {
+          const isKey = (flags & 1) !== 0;
+          const copyBytes = payload.slice();
+          if (slot.configuring || !slot.configured) {
+            if (isKey) slot.pendingChunks = [{ isKey: true, tsMs, bytes: copyBytes }];
+            else if (slot.pendingChunks.length > 0 && slot.pendingChunks.length < 8) {
+              slot.pendingChunks.push({ isKey: false, tsMs, bytes: copyBytes });
+            }
+            continue;
+          }
+          decodeChunkOnSlot(slot, isKey, tsMs, copyBytes);
+        } else if (msgType === 3) {
+          failSlot(slot);
+        }
+      }
+      if (off > 0) buf = buf.slice(off);
+    }
+  } catch (err) {
+    if (!abortCtrl.signal.aborted) {
+      slots.forEach(failSlot);
+    }
+  }
 }
 
 function scheduleLiveTick(delay = 120) {
   clearLiveTimer();
   if (state.section !== "live" || !state.liveRunning) return;
   const gen = state.liveGen;
-  state.liveTimer = setTimeout(() => startLiveWorkerPool(gen), delay);
+  state.liveTimer = setTimeout(() => {
+    startRtspWallStream(gen);
+    startLiveWorkerPool(gen);
+  }, delay);
+}
+
+function startRtspWallStream(gen) {
+  if (!HAS_WEBCODECS || state.data?.demo_mode) return;
+  const modalOpen = !$("camModal").classList.contains("hidden");
+  if (modalOpen || document.hidden || state.liveGen !== gen) return;
+
+  const canvases = Array.from(document.querySelectorAll("#liveGrid canvas[data-video-key]"));
+  if (!canvases.length) return;
+
+  const targets = canvases.slice(0, 16).map((cvs) => {
+    const key = cvs.dataset.videoKey;
+    state.liveRtspActiveKeys.add(key);
+    return {
+      key,
+      nvrId: cvs.dataset.nvrId,
+      channel: Number(cvs.dataset.camCh),
+      canvas: cvs,
+      timeEl: document.querySelector(`[data-live-time="${key}"]`),
+    };
+  });
+
+  const abortCtrl = new AbortController();
+  state.liveMuxAbort = abortCtrl;
+  runBinaryMuxStream(
+    targets,
+    state.liveQuality,
+    abortCtrl,
+    (key, dec) => state.liveDecoders.set(key, dec),
+    (slot) => {
+      state.liveRtspActiveKeys.delete(slot.key);
+      state.liveRtspFallbackKeys.add(slot.key);
+    }
+  );
 }
 
 function fetchOneLiveCard(img) {
@@ -327,7 +598,6 @@ function fetchOneLiveCard(img) {
       if (ok) {
         state.liveBackoffUntil.delete(key);
       } else {
-        // Cool down only the failing/offline channel so healthy cameras keep full FPS
         state.liveBackoffUntil.set(key, Date.now() + 8000);
       }
       resolve(ok);
@@ -337,7 +607,7 @@ function fetchOneLiveCard(img) {
       if (state.section === "live" && state.liveRunning && img.isConnected) {
         img.src = loader.src;
         const tEl = document.querySelector(`[data-live-time="${key}"]`);
-        if (tEl) tEl.textContent = new Date().toTimeString().slice(0, 8);
+        if (tEl && !state.liveRtspActiveKeys.has(key)) tEl.textContent = new Date().toTimeString().slice(0, 8);
       }
       finish(true);
     };
@@ -350,13 +620,17 @@ function startLiveWorkerPool(gen) {
   const inFlight = new Set();
   const lastFetched = new Map();
   let rrCursor = 0;
-  const concurrency = 5; // Keep 1 browser HTTP/1.1 connection free for clicks/API
+  const concurrency = 4;
 
   const pickNextImg = () => {
-    const all = Array.from(document.querySelectorAll("#liveGrid img[data-live-key]"));
+    const all = Array.from(document.querySelectorAll("#liveGrid img[data-live-key]")).filter((img) => {
+      const k = img.dataset.liveKey;
+      // Skip cameras actively decoding real 25 FPS RTSP H.264/H.265 video
+      return !state.liveRtspActiveKeys.has(k);
+    });
     if (!all.length) return null;
     const now = Date.now();
-    const minInterval = state.liveQuality === "main" ? 280 : 120;
+    const minInterval = state.liveQuality === "main" ? 300 : 140;
     const visible = all.filter(isImgVisibleInViewport);
     const pool = visible.length ? visible : all;
 
@@ -382,7 +656,7 @@ function startLiveWorkerPool(gen) {
       }
       const img = pickNextImg();
       if (!img) {
-        await new Promise((r) => setTimeout(r, 45));
+        await new Promise((r) => setTimeout(r, 120));
         continue;
       }
       const key = img.dataset.liveKey;
@@ -421,6 +695,16 @@ function updateModalContent(cam, slotLabel) {
 }
 
 function stopModalStream() {
+  if (state.modalMuxAbort) {
+    try { state.modalMuxAbort.abort(); } catch {}
+    state.modalMuxAbort = null;
+  }
+  if (state.modalDecoder) {
+    try { if (state.modalDecoder.state !== "closed") state.modalDecoder.close(); } catch {}
+    state.modalDecoder = null;
+  }
+  const cvs = $("modalCanvas");
+  if (cvs) cvs.classList.add("hidden");
   const img = $("modalImg");
   if (state.modalSlot === "live" && img) img.src = "";
   $("btnLiveQuality").classList.add("hidden");
@@ -429,10 +713,11 @@ function stopModalStream() {
 function closeCamModal() {
   stopModalStream();
   $("camModal").classList.add("hidden");
-  if (state.section === "live" && state.liveRunning) scheduleLiveTick(300);
+  if (state.section === "live" && state.liveRunning) scheduleLiveTick(120);
 }
 
 function openCamModal(cam, startMode = "live") {
+  clearLiveTimer();
   stopModalStream();
   state.activeCam = cam;
   $("customCamDetails").open = cam.status !== "ok" && (cam.issues || []).some((x) => x.includes("403") || x.includes("Custom"));
@@ -446,7 +731,7 @@ function openCamModal(cam, startMode = "live") {
 
 async function switchModalSlot(mslot) {
   if (!state.activeCam) return;
-  if (state.modalSlot === "live" && mslot !== "live") $("modalImg").src = "";
+  if (state.modalSlot === "live" && mslot !== "live") stopModalStream();
   state.modalSlot = mslot;
   document.querySelectorAll("#modalCompareGroup .seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.mslot === mslot);
@@ -458,16 +743,50 @@ async function switchModalSlot(mslot) {
   const nvrId = cam.nvr_id || state.activeNvr || "nvr-1";
 
   if (mslot === "live") {
+    stopModalStream();
+    $("btnLiveQuality").classList.remove("hidden");
     const img = $("modalImg");
-    img.style.display = "block";
-    img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=12&save_photo=1&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
+    const cvs = $("modalCanvas");
+    if (cam.image_url) {
+      img.src = `${cam.image_url}?t=${Date.now()}`;
+      img.style.display = "block";
+    } else {
+      img.removeAttribute("src");
+      img.style.display = "none";
+    }
     $("modalNvrBadge").textContent = cam.nvr_name || nvrId;
     $("modalCh").textContent = `CH ${String(cam.channel).padStart(2, "0")}`;
     $("modalTitle").textContent = cam.name;
-    $("modalMeta").textContent = `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"} | Контрольное фото автоматически сохранено в папку даты (live)`;
     const issEl = $("modalIssues");
-    issEl.textContent = "Идёт непрерывный живой поток. Нажмите «Сохранить фото в архив» для дополнительного кадра.";
     issEl.classList.add("is-info");
+
+    if (HAS_WEBCODECS && !state.data?.demo_mode) {
+      $("modalMeta").textContent = `Режим: LIVE RTSP H.264/H.265 (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"}`;
+      issEl.textContent = "Идёт прямой видеопоток с регистратора (RTSP 554 -> WebCodecs 25 FPS).";
+      const abortCtrl = new AbortController();
+      state.modalMuxAbort = abortCtrl;
+      runBinaryMuxStream(
+        [{ key: `modal:${nvrId}:${cam.channel}`, nvrId, channel: Number(cam.channel), canvas: cvs, timeEl: null }],
+        state.liveQuality,
+        abortCtrl,
+        (_, dec) => {
+          state.modalDecoder = dec;
+          img.style.display = "none";
+        },
+        () => {
+          if (abortCtrl.signal.aborted) return;
+          cvs.classList.add("hidden");
+          img.style.display = "block";
+          img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=12&save_photo=0&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
+          issEl.textContent = "RTSP-кодек не поддерживается браузером — включён резервный MJPEG-поток.";
+        }
+      );
+    } else {
+      img.style.display = "block";
+      img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=12&save_photo=0&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
+      $("modalMeta").textContent = `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"}`;
+      issEl.textContent = "Идёт непрерывный живой поток.";
+    }
     return;
   }
 
@@ -754,6 +1073,7 @@ function wireEvents() {
       document.querySelectorAll("[data-liveq]").forEach((b) => b.classList.toggle("active", b === btn));
       $("btnLiveQuality").textContent = state.liveQuality.toUpperCase();
       renderLiveGrid();
+      if (state.section === "live" && state.liveRunning) scheduleLiveTick(50);
     });
   });
 

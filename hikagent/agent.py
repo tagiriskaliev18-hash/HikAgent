@@ -11,7 +11,7 @@ import urllib.request
 from typing import Any
 
 from .capture import list_archive_dates, load_run, run_capture
-from .config import cfg_for_nvr, get_nvr_by_id, get_nvrs, is_nvr_configured, resolve_snapshots_dir
+from .config import cfg_for_nvr, get_nvr_by_id, get_nvrs, is_nvr_configured, resolve_meta_dir, resolve_snapshots_dir
 from .demo import ensure_demo_archive
 from .hikvision import HikvisionClient
 from .scheduler import get_tasks_status
@@ -211,8 +211,9 @@ class HikvisionAgent:
 
     def _latest_report(self) -> dict[str, Any]:
         snap_dir = resolve_snapshots_dir(self.cfg)
+        meta_dir = resolve_meta_dir(self.cfg)
         if is_nvr_configured(self.cfg):
-            multi_file = snap_dir / "latest_multi.json"
+            multi_file = meta_dir / "latest_multi.json"
             if multi_file.exists():
                 try:
                     data = json.loads(multi_file.read_text(encoding="utf-8"))
@@ -284,6 +285,7 @@ class HikvisionAgent:
 
     def _run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         snap_dir = resolve_snapshots_dir(self.cfg)
+        meta_dir = resolve_meta_dir(self.cfg)
         if name == "get_nvr_status":
             rep = self._latest_report()
             return {
@@ -341,13 +343,13 @@ class HikvisionAgent:
 
         if name == "list_snapshot_dates":
             if is_nvr_configured(self.cfg):
-                return {"demo_mode": False, "dates": list_archive_dates(snap_dir)}
+                return {"demo_mode": False, "dates": list_archive_dates(meta_dir)}
             return {"demo_mode": True, "dates": list_archive_dates(snap_dir / "_demo")}
 
         if name == "get_report":
             d = str(args.get("date") or "").strip()
             s = str(args.get("slot") or "").strip()
-            base = snap_dir if is_nvr_configured(self.cfg) else (snap_dir / "_demo")
+            base = meta_dir if is_nvr_configured(self.cfg) else (snap_dir / "_demo")
             if d and s:
                 rep = load_run(base, d, s)
                 return rep or {"ok": False, "error": f"Отчёт за {d}/{s} не найден"}

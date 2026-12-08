@@ -32,6 +32,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "nvrs": [],
     "storage": {
         "snapshots_dir": str(BASE_DIR / "snapshots"),
+        "meta_dir": "",
         "keep_days": 60,
     },
     "schedule": {
@@ -115,6 +116,18 @@ def resolve_snapshots_dir(cfg: dict[str, Any]) -> Path:
         return BASE_DIR / "snapshots"
     p = Path(raw)
     return p if p.is_absolute() else (BASE_DIR / p)
+
+
+def resolve_meta_dir(cfg: dict[str, Any]) -> Path:
+    """Directory for internal JSON/MD reports & latest_multi.json (keeps snapshots_dir pure JPG when set)."""
+    storage = cfg.get("storage", {})
+    raw = str(storage.get("meta_dir") or "").strip()
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else (BASE_DIR / p)
+    if storage.get("clean_snapshots_only"):
+        return BASE_DIR / ".meta"
+    return resolve_snapshots_dir(cfg)
 
 
 def get_nvrs(cfg: dict[str, Any]) -> list[dict[str, Any]]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import queue
 import threading
 import time
 import urllib.parse
@@ -22,12 +23,14 @@ from .config import (
     load_config,
     mask_config,
     normalize_nvr,
+    resolve_meta_dir,
     resolve_snapshots_dir,
     save_config,
 )
 from .demo import DEMO_NVRS, ensure_demo_archive
 from .hikvision import HikvisionClient, open_nvr_ie, probe_nvr_ports
 from .notifier import send_windows_toast
+from .rtsp_stream import GLOBAL_RTSP_HUB, MSG_ERROR, MSG_HEARTBEAT, pack_mux_packet
 from .scheduler import get_tasks_status, install_tasks, remove_tasks
 
 WEB_DIR = BASE_DIR / "web"
@@ -127,12 +130,13 @@ def _query_live_nvr_snapshot_state(cfg: dict[str, Any], nvr: dict[str, Any]) -> 
 def _build_state_payload(cfg_path: Path | None = None, selected_nvr: str = "all") -> dict[str, Any]:
     cfg = load_config(cfg_path)
     snap_dir = resolve_snapshots_dir(cfg)
+    meta_dir = resolve_meta_dir(cfg)
     configured = is_nvr_configured(cfg)
     nvrs = get_nvrs(cfg)
 
     nvr_cards: list[dict[str, Any]] = []
     if configured:
-        multi_file = snap_dir / "latest_multi.json"
+        multi_file = meta_dir / "latest_multi.json"
         cached: dict[str, Any] = {}
         if multi_file.exists():
             try:
@@ -142,9 +146,9 @@ def _build_state_payload(cfg_path: Path | None = None, selected_nvr: str = "all"
             except Exception:
                 pass
         # Fallback to single legacy latest_status.json if present
-        if not cached and (snap_dir / "latest_status.json").exists() and nvrs:
+        if not cached and (meta_dir / "latest_status.json").exists() and nvrs:
             try:
-                legacy = json.loads((snap_dir / "latest_status.json").read_text(encoding="utf-8"))
+                legacy = json.loads((meta_dir / "latest_status.json").read_text(encoding="utf-8"))
                 legacy.setdefault("nvr_id", nvrs[0]["id"])
                 legacy.setdefault("nvr_name", nvrs[0]["name"])
                 for c in legacy.get("cameras", []):
@@ -226,7 +230,7 @@ def _build_state_payload(cfg_path: Path | None = None, selected_nvr: str = "all"
                     "offline": sum(1 for c in all_cams if c["status"] in ("offline", "error")),
                 },
             }
-        dates = list_archive_dates(snap_dir, nvr_id=active_id)
+        dates = list_archive_dates(meta_dir, nvr_id=active_id)
     else:
         active_id = selected_nvr if selected_nvr in {d["id"] for d in DEMO_NVRS} else "all"
         run_data = ensure_demo_archive(snap_dir, nvr_id=None if active_id == "all" else active_id)
@@ -330,6 +334,69 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 return
             mime = _EXTRA_MIMES.get(candidate.suffix.lower()) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
             self._send_bytes(200, candidate.read_bytes(), mime)
+
+        def _stream_live_mux(self, cams_param: str, stream: str) -> None:
+            """Stream real-time 25 FPS H.264/H.265 Access Units for multiple cameras over 1 HTTP connection."""
+            cfg = load_config(cfg_path)
+            raw_items = [x.strip() for x in (cams_param or "").split(",") if x.strip()][:32]
+            if not raw_items:
+                self._send_json(400, {"ok": False, "error": "Missing cams parameter"})
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if not is_nvr_configured(cfg):
+                try:
+                    for idx in range(len(raw_items)):
+                        self.wfile.write(pack_mux_packet(MSG_ERROR, idx, 0, 0, b"DEMO"))
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
+
+            out_q: queue.Queue[tuple[int, int, int, int, bytes]] = queue.Queue(maxsize=128)
+            active_subs: list[tuple[Any, Any]] = []
+            try:
+                self.wfile.write(pack_mux_packet(MSG_HEARTBEAT, 0, 0, 0, b""))
+                self.wfile.flush()
+
+                for idx, item in enumerate(raw_items):
+                    if ":" in item:
+                        nid, ch_s = item.rsplit(":", 1)
+                    else:
+                        nid, ch_s = "", item
+                    if not ch_s.isdigit():
+                        self.wfile.write(pack_mux_packet(MSG_ERROR, idx, 0, 0, b"Invalid channel"))
+                        continue
+                    nvr = get_nvr_by_id(cfg, nid or None)
+                    if not nvr:
+                        self.wfile.write(pack_mux_packet(MSG_ERROR, idx, 0, 0, b"NVR not found"))
+                        continue
+                    worker, sub = GLOBAL_RTSP_HUB.subscribe(nvr, int(ch_s), stream, idx, out_q)
+                    active_subs.append((worker, sub))
+                self.wfile.flush()
+
+                while True:
+                    try:
+                        msg_type, cam_idx, flags, ts_ms, payload = out_q.get(timeout=2.0)
+                        pkt = pack_mux_packet(msg_type, cam_idx, flags, ts_ms, payload)
+                    except queue.Empty:
+                        pkt = pack_mux_packet(MSG_HEARTBEAT, 0, 0, 0, b"")
+                    self.wfile.write(pkt)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                for worker, sub in active_subs:
+                    try:
+                        worker.unsubscribe(sub)
+                    except Exception:
+                        pass
 
         def _stream_live_mjpeg(
             self,
@@ -456,6 +523,14 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 self._send_bytes(200, frame, "image/jpeg")
                 return
 
+            if path == "/api/live-mux":
+                cams_param = (qs.get("cams", [""])[0]).strip()
+                stream = (qs.get("stream", ["sub"])[0]).strip().lower()
+                if stream not in ("sub", "main"):
+                    stream = "sub"
+                self._stream_live_mux(cams_param, stream)
+                return
+
             if path.startswith("/api/live/"):
                 nvr_id, ch = _parse_nvr_and_channel(path[len("/api/live/"):])
                 if ch is None:
@@ -490,8 +565,9 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
             if path == "/api/dates":
                 sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
                 cfg = load_config(cfg_path)
+                meta_root = resolve_meta_dir(cfg)
                 snap_root = resolve_snapshots_dir(cfg)
-                base = snap_root if is_nvr_configured(cfg) else (snap_root / "_demo")
+                base = meta_root if is_nvr_configured(cfg) else (snap_root / "_demo")
                 self._send_json(200, {"ok": True, "dates": list_archive_dates(base, nvr_id=sel_nvr)})
                 return
 
@@ -500,8 +576,9 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 slot_s = (qs.get("slot", ["morning"])[0]).strip()
                 sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
                 cfg = load_config(cfg_path)
+                meta_root = resolve_meta_dir(cfg)
                 snap_root = resolve_snapshots_dir(cfg)
-                base = snap_root if is_nvr_configured(cfg) else (snap_root / "_demo")
+                base = meta_root if is_nvr_configured(cfg) else (snap_root / "_demo")
                 rep = load_run(base, date_s, slot_s, nvr_id=sel_nvr)
                 if not rep:
                     self._send_json(404, {"ok": False, "error": f"Слот {date_s}/{slot_s} не найден"})
@@ -511,7 +588,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "2.3", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "3.0", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
@@ -584,7 +661,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 save_config(cfg, cfg_path)
                 # Drop stale cached report for this NVR so the dashboard re-queries with new host/credentials immediately
                 try:
-                    mf = resolve_snapshots_dir(cfg) / "latest_multi.json"
+                    mf = resolve_meta_dir(cfg) / "latest_multi.json"
                     if mf.exists():
                         mdata = json.loads(mf.read_text(encoding="utf-8"))
                         if isinstance(mdata, dict) and norm["id"] in mdata:
@@ -628,7 +705,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 cfg["nvrs"] = nvrs
                 save_config(cfg, cfg_path)
                 try:
-                    mf = resolve_snapshots_dir(cfg) / "latest_multi.json"
+                    mf = resolve_meta_dir(cfg) / "latest_multi.json"
                     if mf.exists():
                         mdata = json.loads(mf.read_text(encoding="utf-8"))
                         if isinstance(mdata, dict) and target_id in mdata:
@@ -666,7 +743,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 cfg["nvrs"] = nvrs
                 save_config(cfg, cfg_path)
                 try:
-                    mf = resolve_snapshots_dir(cfg) / "latest_multi.json"
+                    mf = resolve_meta_dir(cfg) / "latest_multi.json"
                     if mf.exists():
                         mdata = json.loads(mf.read_text(encoding="utf-8"))
                         if isinstance(mdata, dict) and target["id"] in mdata:

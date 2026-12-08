@@ -10,5 +10,6 @@ __pycache__/
 *.log
 fixer_config.json
 _fixer_backups/
+.meta/
 *.bak
 
