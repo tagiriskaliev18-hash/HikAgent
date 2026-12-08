@@ -23,12 +23,12 @@ if (($env:TEMP -like "*~*") -or (-not (Test-Path -LiteralPath $env:TEMP))) {
 
 # 1. Locate existing HikAgent directory
 if (-not $InstallDir) {
-  foreach ($cand in @(
-    "D:\HikAgent",
-    (Join-Path $env:USERPROFILE "HikAgent"),
-    (Get-Location).Path
-  )) {
-    if ($cand -and (Test-Path -LiteralPath (Join-Path $cand "hikagent\hikvision.py"))) {
+  $candDirs = @()
+  if (Test-Path -LiteralPath "D:\") { $candDirs += "D:\HikAgent" }
+  $candDirs += (Join-Path $env:USERPROFILE "HikAgent")
+  $candDirs += (Get-Location).Path
+  foreach ($cand in $candDirs) {
+    if ($cand -and (Test-Path -LiteralPath $cand) -and (Test-Path -LiteralPath ([IO.Path]::Combine($cand, "hikagent\hikvision.py")))) {
       $InstallDir = $cand
       break
     }
