@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +49,33 @@ _EXTRA_MIMES = {
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+_CLIENT_CACHE_LOCK = threading.Lock()
+_CLIENT_CACHE: dict[tuple[Any, ...], HikvisionClient] = {}
+
+
+def _get_cached_client(cfg: dict[str, Any], nvr: dict[str, Any]) -> HikvisionClient:
+    """Reuse persistent Keep-Alive & Digest-nonce HikvisionClient per NVR for high-FPS live frames."""
+    ov_sig = json.dumps(nvr.get("channel_overrides") or {}, sort_keys=True, ensure_ascii=False)
+    key = (
+        nvr.get("id"),
+        nvr.get("host"),
+        int(nvr.get("port") or 80),
+        bool(nvr.get("use_https", False)),
+        nvr.get("username"),
+        nvr.get("password"),
+        nvr.get("snapshot_stream"),
+        ov_sig,
+    )
+    with _CLIENT_CACHE_LOCK:
+        hv = _CLIENT_CACHE.get(key)
+        if hv is None:
+            if len(_CLIENT_CACHE) > 24:
+                _CLIENT_CACHE.clear()
+            hv = HikvisionClient(cfg_for_nvr(cfg, nvr))
+            _CLIENT_CACHE[key] = hv
+        return hv
 
 
 def _query_live_nvr_snapshot_state(cfg: dict[str, Any], nvr: dict[str, Any]) -> dict[str, Any]:
@@ -343,7 +371,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 self._send_json(404, {"ok": False, "error": f"Регистратор '{nvr_id}' не найден"})
                 return
 
-            hv = HikvisionClient(cfg_for_nvr(cfg, nvr))
+            hv = _get_cached_client(cfg, nvr)
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -416,7 +444,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 if not nvr:
                     self._send_json(404, {"ok": False, "error": "NVR not found"})
                     return
-                frame, err = HikvisionClient(cfg_for_nvr(cfg, nvr)).fetch_live_jpeg(ch, stream=stream, timeout=6, camera_ip=cam_ip)
+                frame, err = _get_cached_client(cfg, nvr).fetch_live_jpeg(ch, stream=stream, timeout=6, camera_ip=cam_ip)
                 if not frame:
                     self._send_json(502, {"ok": False, "error": err or "Live frame unavailable"})
                     return
@@ -483,7 +511,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "2.2", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "2.3", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})

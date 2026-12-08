@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -108,7 +110,7 @@ def _encode_hik_session_password(
         for _ in range(2, iters):
             h = _s256(h)
         return h
-    h = _s256(f"{password}{challenge}")
+    h = f"{_s256(password)}{challenge}"
     for _ in range(1, iters):
         h = _s256(h)
     return h
@@ -229,6 +231,9 @@ class HikvisionClient:
         scheme = "https" if self.use_https else "http"
         self.base_url = f"{scheme}://{self.host}:{self.port}"
         self._opener = self._build_opener()
+        self._auth_lock = threading.Lock()
+        self._local = threading.local()
+        self._working_stream_ids: dict[tuple[int, str], int] = {}
 
     def _find_ffmpeg(self) -> str | None:
         if self.ffmpeg_path_hint and Path(self.ffmpeg_path_hint).is_file():
@@ -342,16 +347,60 @@ class HikvisionClient:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         return urllib.request.build_opener(*handlers)
 
+    def _get_thread_conn(self, timeout: int = 8) -> http.client.HTTPConnection:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+                return conn
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if self.use_https:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        self._local.conn = conn
+        return conn
+
+    def _reset_thread_conn(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _raw_open(self, url: str, headers: dict[str, str], timeout: int = 8) -> tuple[int, bytes, list[str]]:
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                return int(resp.status), resp.read(), list(resp.headers.get_all("WWW-Authenticate") or [])
-        except urllib.error.HTTPError as exc:
-            code = int(exc.code)
-            body = exc.read() if exc.fp else b""
-            auths = list(exc.headers.get_all("WWW-Authenticate") or []) if exc.headers else []
-            return code, body, auths
+        """Direct LAN HTTP/1.1 Keep-Alive GET (reuses per-thread socket, zero corporate proxy)."""
+        parsed = urllib.parse.urlparse(url)
+        req_path = parsed.path or "/"
+        if parsed.query:
+            req_path = f"{req_path}?{parsed.query}"
+        req_headers = {"Connection": "keep-alive", **headers}
+
+        for attempt in range(2):
+            conn = self._get_thread_conn(timeout=timeout)
+            try:
+                conn.request("GET", req_path, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                body = resp.read()
+                auths = list(resp.headers.get_all("WWW-Authenticate") or [])
+                if resp.will_close:
+                    self._reset_thread_conn()
+                return status, body, auths
+            except (http.client.HTTPException, OSError):
+                self._reset_thread_conn()
+                if attempt == 1:
+                    raise
+        return 500, b"", []
 
     def _session_headers(self, base_headers: dict[str, str]) -> dict[str, str]:
         hdrs = dict(base_headers)
@@ -440,10 +489,12 @@ class HikvisionClient:
             self._session_login_failed = False
 
         # 2. Reuse last negotiated Digest challenge if available to save a round-trip
-        cached_ch = getattr(self, "_last_digest_challenge", "")
+        with self._auth_lock:
+            cached_ch = getattr(self, "_last_digest_challenge", "")
+            nc = int(getattr(self, "_digest_nc", 0)) + 1 if cached_ch else 0
+            if cached_ch:
+                self._digest_nc = nc
         if cached_ch and self.username:
-            nc = int(getattr(self, "_digest_nc", 0)) + 1
-            self._digest_nc = nc
             auth_h = _build_digest_auth_header(cached_ch, "GET", path, self.username, self.password, nc=nc)
             if auth_h:
                 st, body, auths = self._raw_open(url, {**base_headers, "Authorization": auth_h}, timeout=timeout)
@@ -486,8 +537,9 @@ class HikvisionClient:
             st, body, _ = self._raw_open(url, {**base_headers, "Authorization": auth_h}, timeout=timeout)
             last_body = body
             if st != 401:
-                self._last_digest_challenge = ch
-                self._digest_nc = 1
+                with self._auth_lock:
+                    self._last_digest_challenge = ch
+                    self._digest_nc = 1
                 return st, body
 
         # Fallback to HTTP Basic Auth (used by older firmware or when NVR Web Auth is set to digest/basic)
@@ -866,9 +918,10 @@ class HikvisionClient:
 
         primary = channel * 100 + (2 if stream == "sub" else 1)
         secondary = channel * 100 + (1 if stream == "sub" else 2)
+        cached_sid = self._working_stream_ids.get((channel, stream))
         candidates: list[int] = []
-        for s in (primary, secondary, channel):
-            if s > 0 and s not in candidates:
+        for s in (cached_sid, primary, secondary, channel):
+            if s and s > 0 and s not in candidates:
                 candidates.append(s)
 
         last_err = "ISAPI unavailable"
@@ -876,6 +929,7 @@ class HikvisionClient:
             try:
                 status, content = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
                 if status == 200 and content.startswith(b"\xff\xd8"):
+                    self._working_stream_ids[(channel, stream)] = sid
                     return content, None
                 last_err = f"HTTP {status} (ch {sid})"
                 if status == 401:
@@ -961,7 +1015,7 @@ class HikvisionClient:
                             pass
 
         # Universal zero-dependency ISAPI JPEG loop (works everywhere without ffmpeg)
-        interval = 1.0 / max(0.5, min(target_fps, 8.0))
+        interval = 1.0 / max(0.5, min(target_fps, 15.0))
         consecutive_errors = 0
         while consecutive_errors < 5:
             t0 = time.perf_counter()

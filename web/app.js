@@ -5,6 +5,8 @@ const state = {
   run: null,
   liveRunning: true,
   liveTimer: null,
+  liveGen: 0,
+  liveBackoffUntil: new Map(),
   liveQuality: "sub",
   liveFilter: "all",
   liveSavedKeys: new Set(),
@@ -287,54 +289,113 @@ function renderSnapGrid() {
 }
 
 function clearLiveTimer() {
+  state.liveGen += 1;
   if (state.liveTimer) {
     clearTimeout(state.liveTimer);
     state.liveTimer = null;
   }
 }
 
-function scheduleLiveTick(delay = 900) {
-  clearLiveTimer();
-  if (state.section !== "live" || !state.liveRunning) return;
-  state.liveTimer = setTimeout(tickLiveWall, delay);
+function isImgVisibleInViewport(img) {
+  const r = img.getBoundingClientRect();
+  return r.bottom > -80 && r.top < window.innerHeight + 160 && r.width > 0;
 }
 
-async function tickLiveWall() {
+function scheduleLiveTick(delay = 120) {
+  clearLiveTimer();
   if (state.section !== "live" || !state.liveRunning) return;
-  const modalOpen = !$("camModal").classList.contains("hidden");
-  if (!modalOpen && !document.hidden) {
-    const imgs = Array.from(document.querySelectorAll("#liveGrid img[data-live-key]"));
-    const batchSize = 3;
-    for (let i = 0; i < imgs.length && state.section === "live" && state.liveRunning; i += batchSize) {
-      const batch = imgs.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(
-          (img) =>
-            new Promise((resolve) => {
-              const key = img.dataset.liveKey;
-              const nvrId = img.dataset.nvrId;
-              const ch = img.dataset.camCh;
-              const ip = img.dataset.camIp || "";
-              const name = img.dataset.camName || "";
-              const save = !state.liveSavedKeys.has(key);
-              if (save) state.liveSavedKeys.add(key);
-              const loader = new Image();
-              loader.onload = () => {
-                if (state.section === "live" && state.liveRunning) {
-                  img.src = loader.src;
-                  const tEl = document.querySelector(`[data-live-time="${key}"]`);
-                  if (tEl) tEl.textContent = new Date().toTimeString().slice(0, 8);
-                }
-                resolve();
-              };
-              loader.onerror = () => resolve();
-              loader.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${ch}?stream=${state.liveQuality}&save=${save ? 1 : 0}&ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name)}&t=${Date.now()}`;
-            })
-        )
-      );
+  const gen = state.liveGen;
+  state.liveTimer = setTimeout(() => startLiveWorkerPool(gen), delay);
+}
+
+function fetchOneLiveCard(img) {
+  return new Promise((resolve) => {
+    const key = img.dataset.liveKey;
+    const nvrId = img.dataset.nvrId;
+    const ch = img.dataset.camCh;
+    const ip = img.dataset.camIp || "";
+    const name = img.dataset.camName || "";
+    const save = !state.liveSavedKeys.has(key);
+    if (save) state.liveSavedKeys.add(key);
+
+    const loader = new Image();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(guard);
+      if (ok) {
+        state.liveBackoffUntil.delete(key);
+      } else {
+        // Cool down only the failing/offline channel so healthy cameras keep full FPS
+        state.liveBackoffUntil.set(key, Date.now() + 8000);
+      }
+      resolve(ok);
+    };
+    const guard = setTimeout(() => finish(false), 5500);
+    loader.onload = () => {
+      if (state.section === "live" && state.liveRunning && img.isConnected) {
+        img.src = loader.src;
+        const tEl = document.querySelector(`[data-live-time="${key}"]`);
+        if (tEl) tEl.textContent = new Date().toTimeString().slice(0, 8);
+      }
+      finish(true);
+    };
+    loader.onerror = () => finish(false);
+    loader.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${ch}?stream=${state.liveQuality}&save=${save ? 1 : 0}&ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name)}&t=${Date.now()}`;
+  });
+}
+
+function startLiveWorkerPool(gen) {
+  const inFlight = new Set();
+  const lastFetched = new Map();
+  let rrCursor = 0;
+  const concurrency = 5; // Keep 1 browser HTTP/1.1 connection free for clicks/API
+
+  const pickNextImg = () => {
+    const all = Array.from(document.querySelectorAll("#liveGrid img[data-live-key]"));
+    if (!all.length) return null;
+    const now = Date.now();
+    const minInterval = state.liveQuality === "main" ? 280 : 120;
+    const visible = all.filter(isImgVisibleInViewport);
+    const pool = visible.length ? visible : all;
+
+    for (let offset = 0; offset < pool.length; offset++) {
+      const idx = (rrCursor + offset) % pool.length;
+      const img = pool[idx];
+      const key = img.dataset.liveKey;
+      if (inFlight.has(key)) continue;
+      if ((state.liveBackoffUntil.get(key) || 0) > now) continue;
+      if (now - (lastFetched.get(key) || 0) < minInterval) continue;
+      rrCursor = (idx + 1) % pool.length;
+      return img;
     }
+    return null;
+  };
+
+  const workerLoop = async () => {
+    while (state.liveGen === gen && state.section === "live" && state.liveRunning) {
+      const modalOpen = !$("camModal").classList.contains("hidden");
+      if (modalOpen || document.hidden) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      const img = pickNextImg();
+      if (!img) {
+        await new Promise((r) => setTimeout(r, 45));
+        continue;
+      }
+      const key = img.dataset.liveKey;
+      inFlight.add(key);
+      await fetchOneLiveCard(img);
+      lastFetched.set(key, Date.now());
+      inFlight.delete(key);
+    }
+  };
+
+  for (let w = 0; w < concurrency; w++) {
+    workerLoop();
   }
-  scheduleLiveTick(850);
 }
 
 function updateModalContent(cam, slotLabel) {
@@ -399,7 +460,7 @@ async function switchModalSlot(mslot) {
   if (mslot === "live") {
     const img = $("modalImg");
     img.style.display = "block";
-    img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=6&save_photo=1&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
+    img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=12&save_photo=1&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
     $("modalNvrBadge").textContent = cam.nvr_name || nvrId;
     $("modalCh").textContent = `CH ${String(cam.channel).padStart(2, "0")}`;
     $("modalTitle").textContent = cam.name;
