@@ -131,7 +131,7 @@ def test_probe_nvr_auth_reports_session_login_without_leaking_password(tmp_path:
 def test_openai_and_anthropic_tool_call_roundtrips(tmp_path: Path) -> None:
     ws = _make_workspace(tmp_path)
     tools = fixer.LocalToolExecutor(ws)
-    turn_counter = {"oai": 0, "ant": 0}
+    turn_counter = {"oai": 0, "ant": 0, "ol": 0}
 
     class MockLLMHandler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
@@ -165,6 +165,22 @@ def test_openai_and_anthropic_tool_call_roundtrips(tmp_path: Path) -> None:
                     # Verify tool output never carried the raw password
                     assert "SuperSecretNvrPass!99" not in json.dumps(req_body)
                     resp = {"choices": [{"message": {"role": "assistant", "content": "OAI_DONE"}}]}
+            elif self.path.endswith("/api/chat"):
+                turn_counter["ol"] += 1
+                assert req_body["options"]["num_ctx"] == 16384
+                assert req_body["think"] is False
+                if turn_counter["ol"] == 1:
+                    resp = {
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>checking</think>",
+                            "tool_calls": [
+                                {"function": {"name": "read_file", "arguments": {"path": "hikagent/sample.py"}}}
+                            ],
+                        }
+                    }
+                else:
+                    resp = {"message": {"role": "assistant", "content": "<think>done</think>OLLAMA_DONE"}}
             else:
                 turn_counter["ant"] += 1
                 if turn_counter["ant"] == 1:
@@ -199,6 +215,12 @@ def test_openai_and_anthropic_tool_call_roundtrips(tmp_path: Path) -> None:
         )
         ans2 = fixer.run_agent_turn(llm_ant, tools, [], "Прочитай sample.py", "BANNER", max_steps=4)
         assert ans2 == "ANT_DONE"
+
+        llm_ol = fixer.StdlibLLMClient(
+            {"protocol": "ollama", "api_base": f"http://127.0.0.1:{port}", "model": "qwen3:8b", "num_ctx": 16384, "think": False}
+        )
+        ans3 = fixer.run_agent_turn(llm_ol, tools, [], "Прочитай sample.py локально", "BANNER", max_steps=4)
+        assert ans3 == "OLLAMA_DONE"
     finally:
         srv.shutdown()
         srv.server_close()

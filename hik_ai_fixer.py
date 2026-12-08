@@ -40,6 +40,14 @@ BACKUP_DIR_NAME = "_fixer_backups"
 
 PROVIDER_PRESETS: list[dict[str, str]] = [
     {
+        "id": "ollama",
+        "label": "Локальная Ollama на этом ПК (100% офлайн, 16k контекст) [qwen3:8b / qwen3:4b]",
+        "protocol": "ollama",
+        "api_base": "http://127.0.0.1:11434",
+        "default_model": "qwen3:8b",
+        "hint": "qwen3:8b, qwen3:4b, qwen2.5-coder:7b, qwen3:14b",
+    },
+    {
         "id": "xerosharc",
         "label": "XeroSharc Gateway (Claude Sonnet 5.5 / Opus 5.5 / GPT-6.2, ~2 сек) [claude-sonnet-5-5]",
         "protocol": "openai",
@@ -1048,9 +1056,12 @@ class StdlibLLMClient:
         self.model = str(cfg.get("model") or "").strip()
         self.insecure_ssl = bool(cfg.get("insecure_ssl", False))
         self.temperature = float(cfg.get("temperature", 0.2))
+        self.num_ctx = int(cfg.get("num_ctx") or 16384)
+        self.think = bool(cfg.get("think", False))
         self._on_insecure = on_insecure_ssl_fallback
 
     def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+        eff_timeout = max(timeout, 300) if _is_local_url(url) else timeout
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         def _do(unverified: bool) -> dict[str, Any]:
@@ -1062,7 +1073,7 @@ class StdlibLLMClient:
                 handlers.append(urllib.request.HTTPSHandler(context=ctx))
             opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            with opener.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=eff_timeout) as resp:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
 
         try:
@@ -1084,7 +1095,82 @@ class StdlibLLMClient:
         """Returns normalized dict: {'text': str, 'tool_calls': [{'id', 'name', 'arguments'}]}."""
         if self.protocol == "anthropic":
             return self._chat_anthropic(system_prompt, messages, tools)
+        if self.protocol == "ollama":
+            return self._chat_ollama(system_prompt, messages, tools)
         return self._chat_openai(system_prompt, messages, tools)
+
+    def _strip_think(self, text: str) -> str:
+        return re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+
+    def _chat_ollama(self, system_prompt: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        url = self.api_base if self.api_base.endswith("/api/chat") else f"{self.api_base}/api/chat"
+        ol_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["parameters"],
+                },
+            }
+            for t in tools
+        ]
+        ol_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in messages:
+            if m["role"] == "assistant_tool":
+                ol_msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": m.get("text") or "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": tc["name"],
+                                    "arguments": tc["arguments"],
+                                }
+                            }
+                            for tc in m["tool_calls"]
+                        ],
+                    }
+                )
+            elif m["role"] == "tool":
+                ol_msgs.append({"role": "tool", "content": m["content"]})
+            else:
+                ol_msgs.append({"role": m["role"], "content": m["content"]})
+
+        headers = {"Content-Type": "application/json", "User-Agent": f"HikAgent-Fixer/{VERSION}"}
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": ol_msgs,
+            "tools": ol_tools,
+            "stream": False,
+            "think": self.think,
+            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx},
+        }
+        data = self._post_json(url, headers, payload, timeout=300)
+        msg = data.get("message") or {}
+        text = self._strip_think(str(msg.get("content") or ""))
+        parsed_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(msg.get("tool_calls") or [], 1):
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    args_obj = json.loads(raw_args) if raw_args.strip() else {}
+                except Exception:
+                    args_obj = {}
+            elif isinstance(raw_args, dict):
+                args_obj = raw_args
+            else:
+                args_obj = {}
+            parsed_calls.append(
+                {
+                    "id": f"ol_call_{idx}",
+                    "name": str(fn.get("name") or ""),
+                    "arguments": args_obj if isinstance(args_obj, dict) else {},
+                }
+            )
+        return {"text": text, "tool_calls": parsed_calls}
 
     def _chat_openai(self, system_prompt: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         url = self.api_base if self.api_base.endswith("/chat/completions") else f"{self.api_base}/chat/completions"
@@ -1153,7 +1239,7 @@ class StdlibLLMClient:
         if not choices:
             raise RuntimeError(f"Пустой ответ LLM API: {json.dumps(data, ensure_ascii=False)[:400]}")
         msg = choices[0].get("message") or {}
-        text = str(msg.get("content") or "").strip()
+        text = self._strip_think(str(msg.get("content") or ""))
         parsed_calls: list[dict[str, Any]] = []
         for idx, tc in enumerate(msg.get("tool_calls") or [], 1):
             fn = tc.get("function") or {}
@@ -1304,10 +1390,13 @@ def interactive_setup_api(work_dir: Path) -> dict[str, Any]:
     print(f"Примеры моделей: {preset['hint']}")
     model = input(f"Модель [{default_model}]: ").strip() or default_model
 
-    old_key = str(existing.get("api_key") or "") if same_provider else ""
-    key_prompt = "API-ключ (скрытый ввод, Enter — оставить текущий): " if old_key else "API-ключ (скрытый ввод, можно вставить правой кнопкой): "
-    key_in = getpass.getpass(key_prompt).strip()
-    api_key = key_in if key_in else old_key
+    if preset["protocol"] == "ollama":
+        api_key = ""
+    else:
+        old_key = str(existing.get("api_key") or "") if same_provider else ""
+        key_prompt = "API-ключ (скрытый ввод, Enter — оставить текущий): " if old_key else "API-ключ (скрытый ввод, можно вставить правой кнопкой): "
+        key_in = getpass.getpass(key_prompt).strip()
+        api_key = key_in if key_in else old_key
 
     new_cfg = {
         "provider": preset["id"],

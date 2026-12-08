@@ -509,7 +509,7 @@ class HikvisionAgent:
                 "tools": TOOLS_SCHEMA,
                 "stream": False,
                 "think": self.think,
-                "options": {"temperature": self.temperature},
+                "options": {"temperature": self.temperature, "num_ctx": 8192},
             }
             try:
                 status, data = _http_json("POST", endpoint, payload=payload, timeout=90.0)
