@@ -96,6 +96,8 @@ html,
 body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100vw;
   background: var(--bg);
   color: var(--text);
   font-family: var(--sans);
@@ -115,12 +117,15 @@ body {
   position: sticky;
   top: 0;
   z-index: 30;
+  width: 100%;
+  max-width: 100vw;
   min-height: 54px;
-  padding: 6px 16px;
+  padding: 6px 14px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 10px;
   background: rgba(9, 9, 15, 0.92);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -131,7 +136,9 @@ body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .brand-mark {
@@ -335,11 +342,13 @@ body {
 /* Main Workspace */
 .workspace {
   display: grid;
+  width: 100%;
+  max-width: 100vw;
   grid-template-columns: minmax(0, 1fr);
   min-height: calc(100vh - 102px);
 }
 .workspace.ai-open {
-  grid-template-columns: minmax(0, 1fr) 370px;
+  grid-template-columns: minmax(0, 1fr) 340px;
 }
 .workspace:not(.ai-open) .pane-chat {
   display: none;
@@ -872,8 +881,14 @@ body {
   max-width: 400px;
 }
 
+@media (max-width: 1380px) {
+  .metric-lbl { display: none; }
+  .metric-chip { padding: 4px 8px; }
+  .workspace.ai-open { grid-template-columns: minmax(0, 1fr) 310px; }
+}
+
 @media (max-width: 1180px) {
-  .workspace.ai-open { grid-template-columns: minmax(0, 1fr) 330px; }
+  .workspace.ai-open { grid-template-columns: minmax(0, 1fr) 295px; }
   .camera-grid.cols-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 

@@ -146,7 +146,13 @@ def _prompt_single_nvr(cfg: dict[str, Any], index: int, existing: dict[str, Any]
         ch_r = hv.list_channels(timeout=5)
         print(f"OK: {dev.get('device_name') or dev.get('model')} | каналов: {len(ch_r.get('channels', []))}")
     else:
-        print(f"Предупреждение: {dev.get('error')}")
+        ch_r = hv.list_channels(timeout=6)
+        if ch_r.get("ok") and ch_r.get("channels"):
+            print(f"OK (режим просмотра '{nvr['username']}'): найдено каналов: {len(ch_r.get('channels', []))}")
+        else:
+            print(f"Предупреждение: {dev.get('error')}")
+            if ch_r.get("error") and ch_r.get("error") != dev.get("error"):
+                print(f"  Каналы: {ch_r.get('error')}")
     return nvr
 
 
@@ -159,6 +165,8 @@ def _run_setup(cfg: dict[str, Any]) -> int:
     first = _prompt_single_nvr(cfg, 1, existing=existing[0] if existing else None, used_ids=used_ids)
     nvrs.append(first)
     used_ids.add(first["id"])
+    cfg["nvrs"] = list(nvrs)
+    save_config(cfg)
 
     idx = 2
     while True:
@@ -168,6 +176,8 @@ def _run_setup(cfg: dict[str, Any]) -> int:
             nxt = _prompt_single_nvr(cfg, idx, existing=existing[idx - 1] if idx <= len(existing) else None, used_ids=used_ids)
             nvrs.append(nxt)
             used_ids.add(nxt["id"])
+            cfg["nvrs"] = list(nvrs)
+            save_config(cfg)
             idx += 1
         else:
             break
@@ -251,7 +261,7 @@ def _launch_ui_server(
     base_port = int(requested_port or cfg.get("ui", {}).get("port") or 8787)
 
     if _is_our_server_running(host, base_port):
-        url = f"http://{host}:{base_port}"
+        url = f"http://{host}:{base_port}/?v=2.1"
         if open_browser:
             webbrowser.open(url)
         print(f"Hikvision Monitor уже запущен -> {url}")
@@ -273,7 +283,7 @@ def _launch_ui_server(
         print(msg, file=sys.stderr)
         return 1
 
-    url = f"http://{host}:{bound_port}"
+    url = f"http://{host}:{bound_port}/?v=2.1"
     print(f"Hikvision Monitor запущен -> {url} (Ctrl+C для выхода)")
     if open_browser:
         webbrowser.open(url)

@@ -73,8 +73,9 @@ def _query_live_nvr_snapshot_state(cfg: dict[str, Any], nvr: dict[str, Any]) -> 
         }
         for c in ch_res.get("channels", [])
     ]
+    nvr_ok = bool(dev.get("ok") or ch_res.get("ok"))
     return {
-        "ok": bool(dev.get("ok") or ch_res.get("ok")),
+        "ok": nvr_ok,
         "demo_mode": False,
         "nvr_id": nvr["id"],
         "nvr_name": nvr["name"],
@@ -82,7 +83,7 @@ def _query_live_nvr_snapshot_state(cfg: dict[str, Any], nvr: dict[str, Any]) -> 
         "slot": "",
         "timestamp": "",
         "host": nvr.get("host", ""),
-        "error": dev.get("error") or ch_res.get("error"),
+        "error": None if nvr_ok else (dev.get("error") or ch_res.get("error")),
         "nvr_info": dev,
         "hdd": hdd_res.get("disks", []),
         "cameras": cams,
@@ -129,7 +130,11 @@ def _build_state_payload(cfg_path: Path | None = None, selected_nvr: str = "all"
         for nvr in nvrs:
             nid = nvr["id"]
             rep = cached.get(nid)
-            if not rep:
+            if (
+                not rep
+                or (not rep.get("ok") and not rep.get("cameras"))
+                or (rep.get("host") and rep.get("host") != nvr.get("host"))
+            ):
                 rep = _query_live_nvr_snapshot_state(cfg, nvr)
             else:
                 rep.setdefault("nvr_id", nid)
@@ -478,7 +483,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "2.0", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "2.1", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
@@ -549,6 +554,16 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
                 cfg["nvrs"] = nvrs
                 save_config(cfg, cfg_path)
+                # Drop stale cached report for this NVR so the dashboard re-queries with new host/credentials immediately
+                try:
+                    mf = resolve_snapshots_dir(cfg) / "latest_multi.json"
+                    if mf.exists():
+                        mdata = json.loads(mf.read_text(encoding="utf-8"))
+                        if isinstance(mdata, dict) and norm["id"] in mdata:
+                            mdata.pop(norm["id"], None)
+                            mf.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
 
                 test_res = None
                 if body.get("test_connection", True):
@@ -565,6 +580,16 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                     if test_res.get("ok"):
                         ch_r = hv.list_channels(timeout=5)
                         test_res["channels_count"] = len(ch_r.get("channels", []))
+                    else:
+                        ch_r = hv.list_channels(timeout=6)
+                        if ch_r.get("ok") and ch_r.get("channels"):
+                            test_res = {
+                                "ok": True,
+                                "device_name": f"{norm['name']} (viewer)",
+                                "model": "Hikvision NVR",
+                                "channels_count": len(ch_r.get("channels", [])),
+                                "error": None,
+                            }
 
                 self._send_json(200, {"ok": True, "nvr_id": norm["id"], "config": mask_config(load_config(cfg_path)), "test": test_res})
                 return
@@ -574,6 +599,15 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 nvrs = [x for x in get_nvrs(cfg) if x["id"] != target_id]
                 cfg["nvrs"] = nvrs
                 save_config(cfg, cfg_path)
+                try:
+                    mf = resolve_snapshots_dir(cfg) / "latest_multi.json"
+                    if mf.exists():
+                        mdata = json.loads(mf.read_text(encoding="utf-8"))
+                        if isinstance(mdata, dict) and target_id in mdata:
+                            mdata.pop(target_id, None)
+                            mf.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
                 self._send_json(200, {"ok": True, "config": mask_config(load_config(cfg_path))})
                 return
 
@@ -603,6 +637,15 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 target["channel_overrides"] = ov_map
                 cfg["nvrs"] = nvrs
                 save_config(cfg, cfg_path)
+                try:
+                    mf = resolve_snapshots_dir(cfg) / "latest_multi.json"
+                    if mf.exists():
+                        mdata = json.loads(mf.read_text(encoding="utf-8"))
+                        if isinstance(mdata, dict) and target["id"] in mdata:
+                            mdata.pop(target["id"], None)
+                            mf.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
                 self._send_json(200, {"ok": True, "nvr_id": target["id"], "channel": int(ch_s)})
                 return
 

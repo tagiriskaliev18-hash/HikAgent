@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import os
+import re
 import shutil
 import socket
 import ssl
@@ -14,6 +18,91 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+_AUTH_PARAM_RE = re.compile(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))')
+
+
+def _parse_digest_challenge(header: str) -> dict[str, str]:
+    params: dict[str, str] = {}
+    for m in _AUTH_PARAM_RE.finditer(header or ""):
+        params[m.group(1).lower()] = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+    return params
+
+
+def _build_digest_auth_header(
+    challenge: str,
+    method: str,
+    uri: str,
+    username: str,
+    password: str,
+    nc: int = 1,
+) -> str | None:
+    """RFC 2617 / RFC 7616 HTTP Digest Auth (MD5, MD5-sess, SHA-256, SHA-256-sess)."""
+    p = _parse_digest_challenge(challenge)
+    realm = p.get("realm")
+    nonce = p.get("nonce")
+    if realm is None or not nonce:
+        return None
+    alg_raw = (p.get("algorithm") or "MD5").strip()
+    alg = alg_raw.upper()
+    if alg in ("SHA-256", "SHA-256-SESS", "SHA256"):
+        hfn = lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest()
+    elif alg in ("SHA-512-256", "SHA-512-256-SESS"):
+        def hfn(s: str) -> str:
+            try:
+                return hashlib.new("sha512_256", s.encode("utf-8")).hexdigest()
+            except ValueError:
+                return hashlib.sha512(s.encode("utf-8")).hexdigest()
+    else:
+        hfn = lambda s: hashlib.md5(s.encode("utf-8")).hexdigest()
+
+    cnonce = os.urandom(8).hex()
+    nc_val = f"{nc:08x}"
+    ha1 = hfn(f"{username}:{realm}:{password}")
+    if alg.endswith("-SESS"):
+        ha1 = hfn(f"{ha1}:{nonce}:{cnonce}")
+    ha2 = hfn(f"{method.upper()}:{uri}")
+
+    qop_list = [q.strip() for q in (p.get("qop") or "").split(",") if q.strip()]
+    qop = "auth" if "auth" in qop_list else (qop_list[0] if qop_list else "")
+    if qop:
+        resp = hfn(f"{ha1}:{nonce}:{nc_val}:{cnonce}:{qop}:{ha2}")
+    else:
+        resp = hfn(f"{ha1}:{nonce}:{ha2}")
+
+    parts = [
+        f'username="{username}"',
+        f'realm="{realm}"',
+        f'nonce="{nonce}"',
+        f'uri="{uri}"',
+        f'response="{resp}"',
+    ]
+    if p.get("algorithm"):
+        parts.append(f"algorithm={alg_raw}")
+    if p.get("opaque"):
+        parts.append(f'opaque="{p["opaque"]}"')
+    if qop:
+        parts.append(f"qop={qop}")
+        parts.append(f"nc={nc_val}")
+        parts.append(f'cnonce="{cnonce}"')
+    return "Digest " + ", ".join(parts)
+
+
+def _extract_hik_xml_error(body: bytes) -> str:
+    if not body:
+        return ""
+    try:
+        txt = body.decode("utf-8", errors="replace").strip()
+        if "<" not in txt:
+            return ""
+        root = ET.fromstring(txt)
+        sub = _find_text(root, "subStatusCode")
+        st = _find_text(root, "statusString")
+        if sub and st:
+            return f"{st}/{sub}"
+        return sub or st
+    except Exception:
+        return ""
 
 
 def _strip_ns(tag: str) -> str:
@@ -140,30 +229,47 @@ class HikvisionClient:
         u = username or self.username
         p = password if password != "" else self.password
         parsed = urllib.parse.urlparse(url)
-        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        if parsed.hostname:
-            base = f"{parsed.scheme}://{parsed.netloc}"
-            mgr.add_password(None, base, u, p)
-            mgr.add_password(None, parsed.netloc, u, p)
-            mgr.add_password(None, parsed.hostname, u, p)
-        handlers: list[Any] = [
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPDigestAuthHandler(mgr),
-            urllib.request.HTTPBasicAuthHandler(mgr),
-        ]
+        uri = parsed.path or "/"
+        if parsed.query:
+            uri = f"{uri}?{parsed.query}"
+        handlers: list[Any] = [urllib.request.ProxyHandler({})]
         if parsed.scheme == "https":
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(url, headers={"User-Agent": "HikAgent/2.0"})
+        base_headers = {"User-Agent": "HikAgent/2.1"}
+
+        def _try_req(hdrs: dict[str, str]) -> tuple[int, bytes, list[str]]:
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    return int(resp.status), resp.read(), list(resp.headers.get_all("WWW-Authenticate") or [])
+            except urllib.error.HTTPError as exc:
+                return int(exc.code), b"", list(exc.headers.get_all("WWW-Authenticate") or []) if exc.headers else []
+
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                if int(resp.status) == 200:
-                    data = resp.read()
-                    if data.startswith(b"\xff\xd8"):
-                        return data
+            st, data, auths = _try_req(base_headers)
+            if st == 200 and data.startswith(b"\xff\xd8"):
+                return data
+            if st == 401 and u:
+                split_ch: list[str] = []
+                for h in auths:
+                    for part in re.split(r",\s*(?=(?:Digest|Basic)\s)", (h or "").strip(), flags=re.IGNORECASE):
+                        if part.strip():
+                            split_ch.append(part.strip())
+                for ch in [c for c in split_ch if c.lower().startswith("digest ")]:
+                    auth_h = _build_digest_auth_header(ch, "GET", uri, u, p, nc=1)
+                    if not auth_h:
+                        continue
+                    st2, data2, _ = _try_req({**base_headers, "Authorization": auth_h})
+                    if st2 == 200 and data2.startswith(b"\xff\xd8"):
+                        return data2
+                tok = base64.b64encode(f"{u}:{p}".encode("utf-8")).decode("ascii")
+                st3, data3, _ = _try_req({**base_headers, "Authorization": f"Basic {tok}"})
+                if st3 == 200 and data3.startswith(b"\xff\xd8"):
+                    return data3
         except Exception:
             return None
         return None
@@ -200,15 +306,8 @@ class HikvisionClient:
         return None, None
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
-        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        if self.host:
-            mgr.add_password(None, self.base_url, self.username, self.password)
-            mgr.add_password(None, f"{self.host}:{self.port}", self.username, self.password)
-            mgr.add_password(None, self.host, self.username, self.password)
         handlers: list[Any] = [
             urllib.request.ProxyHandler({}),  # Direct LAN connection to NVR, never route NVR via corporate proxy
-            urllib.request.HTTPDigestAuthHandler(mgr),
-            urllib.request.HTTPBasicAuthHandler(mgr),
         ]
         if self.use_https:
             ctx = ssl.create_default_context()
@@ -217,18 +316,80 @@ class HikvisionClient:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         return urllib.request.build_opener(*handlers)
 
-    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
-        url = f"{self.base_url}{path}"
-        req = urllib.request.Request(url, headers={"User-Agent": "HikAgent/1.0"})
+    def _raw_open(self, url: str, headers: dict[str, str], timeout: int = 8) -> tuple[int, bytes, list[str]]:
+        req = urllib.request.Request(url, headers=headers)
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                return int(resp.status), resp.read()
+                return int(resp.status), resp.read(), list(resp.headers.get_all("WWW-Authenticate") or [])
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
             body = exc.read() if exc.fp else b""
-            if code == 401:
-                self._opener = self._build_opener()
-            return code, body
+            auths = list(exc.headers.get_all("WWW-Authenticate") or []) if exc.headers else []
+            return code, body, auths
+
+    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
+        """ISAPI GET with full RFC 7616 SHA-256 + MD5 Digest Auth and Basic Auth fallback."""
+        url = f"{self.base_url}{path}"
+        base_headers = {"User-Agent": "HikAgent/2.1"}
+
+        # Reuse last negotiated Digest challenge if available to save a round-trip
+        cached_ch = getattr(self, "_last_digest_challenge", "")
+        if cached_ch and self.username:
+            nc = int(getattr(self, "_digest_nc", 0)) + 1
+            self._digest_nc = nc
+            auth_h = _build_digest_auth_header(cached_ch, "GET", path, self.username, self.password, nc=nc)
+            if auth_h:
+                st, body, auths = self._raw_open(url, {**base_headers, "Authorization": auth_h}, timeout=timeout)
+                if st != 401:
+                    return st, body
+                if auths:
+                    return self._retry_with_challenges(url, path, base_headers, auths, timeout)
+
+        st, body, auths = self._raw_open(url, base_headers, timeout=timeout)
+        if st != 401 or not self.username:
+            return st, body
+        return self._retry_with_challenges(url, path, base_headers, auths, timeout)
+
+    def _retry_with_challenges(
+        self,
+        url: str,
+        path: str,
+        base_headers: dict[str, str],
+        auths: list[str],
+        timeout: int,
+    ) -> tuple[int, bytes]:
+        # Split combined WWW-Authenticate headers if both Digest and Basic are present
+        challenges: list[str] = []
+        for h in auths:
+            if not h:
+                continue
+            for part in re.split(r",\s*(?=(?:Digest|Basic)\s)", h.strip(), flags=re.IGNORECASE):
+                if part.strip():
+                    challenges.append(part.strip())
+
+        digest_hdrs = [c for c in challenges if c.lower().startswith("digest ")]
+        basic_hdrs = [c for c in challenges if c.lower().startswith("basic")]
+
+        # Prefer SHA-256 / MD5 Digest challenges first (standard for Hikvision V3/V4/V5)
+        last_body = b""
+        for ch in digest_hdrs:
+            auth_h = _build_digest_auth_header(ch, "GET", path, self.username, self.password, nc=1)
+            if not auth_h:
+                continue
+            st, body, _ = self._raw_open(url, {**base_headers, "Authorization": auth_h}, timeout=timeout)
+            last_body = body
+            if st != 401:
+                self._last_digest_challenge = ch
+                self._digest_nc = 1
+                return st, body
+
+        # Fallback to HTTP Basic Auth (used by older firmware or when NVR Web Auth is set to digest/basic)
+        if basic_hdrs or not digest_hdrs:
+            token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+            st, body, _ = self._raw_open(url, {**base_headers, "Authorization": f"Basic {token}"}, timeout=timeout)
+            return st, body
+
+        return 401, last_body
 
     def stream_id_for_channel(self, channel: int) -> int:
         sub_offset = 2 if self.snapshot_stream == "sub" else 1
@@ -257,7 +418,13 @@ class HikvisionClient:
         try:
             status, body = self._get("/ISAPI/System/deviceInfo", timeout=timeout)
             if status == 401:
-                return {"ok": False, "error": "HTTP 401 Unauthorized (проверьте логин/пароль NVR)"}
+                detail = _extract_hik_xml_error(body)
+                suffix = f" [{detail}]" if detail else ""
+                return {"ok": False, "error": f"HTTP 401 Unauthorized (проверьте логин/пароль или права ISAPI у '{self.username}'){suffix}"}
+            if status == 403:
+                detail = _extract_hik_xml_error(body)
+                suffix = f" [{detail}]" if detail else ""
+                return {"ok": False, "error": f"HTTP 403 Forbidden для /ISAPI/System/deviceInfo (учётка '{self.username}' без прав админа){suffix}"}
             if status != 200:
                 return {"ok": False, "error": f"HTTP {status} от /ISAPI/System/deviceInfo"}
             return self.parse_device_info_xml(body.decode("utf-8", errors="replace"))
@@ -362,8 +529,14 @@ class HikvisionClient:
                 chans = self.parse_streaming_channels_xml(body_r.decode("utf-8", errors="replace"))
                 if chans:
                     return {"ok": True, "channels": chans, "error": None}
-            elif st_r == 401:
-                return {"ok": False, "channels": [], "error": "HTTP 401 Unauthorized при опросе каналов"}
+            elif st_r in (401, 403):
+                # Restricted viewer/operator accounts often lack permission to list XML channels
+                # but CAN still fetch /ISAPI/Streaming/channels/{ch}01/picture directly!
+                probed = self._probe_viewer_picture_channels(max_channels=max(self.channel_count_hint, 16), timeout=min(timeout, 3))
+                if probed:
+                    return {"ok": True, "channels": probed, "error": None}
+                if st_r == 401:
+                    return {"ok": False, "channels": [], "error": f"HTTP 401 Unauthorized при опросе каналов (логин '{self.username}')"}
         except Exception as exc:
             err = redact_secrets(str(exc), self.password)
             if self.channel_count_hint > 0:
@@ -397,6 +570,47 @@ class HikvisionClient:
             ]
             return {"ok": True, "channels": fallback, "error": None}
         return {"ok": False, "channels": [], "error": "Каналы NVR не найдены"}
+
+    def _probe_viewer_picture_channels(self, max_channels: int = 16, timeout: int = 3) -> list[dict[str, Any]]:
+        """Discover active channels via direct JPEG snapshot probing for restricted Hikvision viewer/operator logins."""
+        found: list[dict[str, Any]] = []
+        misses = 0
+        for ch in range(1, max_channels + 1):
+            ok_sid = 0
+            got_auth_fail = False
+            for sid in (ch * 100 + 2, ch * 100 + 1):
+                try:
+                    st, content = self._get(f"/ISAPI/Streaming/channels/{sid}/picture", timeout=timeout)
+                    if st == 200 and content.startswith(b"\xff\xd8"):
+                        ok_sid = sid
+                        break
+                    if st == 401:
+                        got_auth_fail = True
+                        break
+                except Exception:
+                    break
+            if got_auth_fail and not found:
+                return []
+            if ok_sid:
+                misses = 0
+                found.append(
+                    {
+                        "channel": ch,
+                        "stream_id": self.stream_id_for_channel(ch),
+                        "name": f"Канал {ch:02d}",
+                        "online": True,
+                        "ip": "",
+                        "source": "viewer_probe",
+                        "raw_status": "online (viewer)",
+                    }
+                )
+            else:
+                misses += 1
+                if found and misses >= 4:
+                    break
+                if not found and ch >= 2:
+                    break
+        return found
 
     def parse_hdd_xml(self, xml_text: str) -> list[dict[str, Any]]:
         root = ET.fromstring(xml_text)

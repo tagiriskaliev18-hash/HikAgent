@@ -15,7 +15,7 @@ const state = {
   activeCam: null,
   modalSlot: "live",
   chatHistory: [],
-  aiOpen: window.innerWidth >= 1100,
+  aiOpen: window.innerWidth >= 1260,
 };
 
 const $ = (id) => document.getElementById(id);

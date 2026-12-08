@@ -166,3 +166,73 @@ def test_custom1_channel_override_snapshot_fallback(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_sha256_digest_auth_and_viewer_channel_probe() -> None:
+    realm = "Hikvision NVR"
+    nonce = "hiksha256nonce999"
+    expected_user = "viewer"
+    expected_pass = "ViewerPass!42"
+    fake_jpg = b"\xff\xd8\xff\xe0" + (b"\x00" * 400) + b"\xff\xd9"
+
+    class Sha256ViewerHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Digest ") and f'username="{expected_user}"' in auth and "SHA-256" in auth:
+                # Verify SHA-256 response mathematically
+                import re
+                m = {k.lower(): (v1 if v1 else v2) for k, v1, v2 in re.findall(r'([a-zA-Z0-9_-]+)=(?:"([^"]*)"|([^\s,]+))', auth)}
+                ha1 = hashlib.sha256(f"{expected_user}:{realm}:{expected_pass}".encode()).hexdigest()
+                ha2 = hashlib.sha256(f"GET:{self.path}".encode()).hexdigest()
+                exp = hashlib.sha256(f"{ha1}:{nonce}:{m['nc']}:{m['cnonce']}:auth:{ha2}".encode()).hexdigest()
+                if m.get("response") == exp:
+                    if self.path in ("/ISAPI/System/deviceInfo", "/ISAPI/ContentMgmt/InputProxy/channels", "/ISAPI/ContentMgmt/InputProxy/channels/status", "/ISAPI/Streaming/channels"):
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if self.path in ("/ISAPI/Streaming/channels/102/picture", "/ISAPI/Streaming/channels/202/picture"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.send_header("Content-Length", str(len(fake_jpg)))
+                        self.end_headers()
+                        self.wfile.write(fake_jpg)
+                        return
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", f'Digest realm="{realm}", qop="auth", algorithm=SHA-256, nonce="{nonce}"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), Sha256ViewerHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = {
+            "nvr": {
+                **DEFAULT_NVR_TEMPLATE,
+                "host": "127.0.0.1",
+                "port": port,
+                "username": expected_user,
+                "password": expected_pass,
+            }
+        }
+        hv = HikvisionClient(cfg)
+        dev = hv.get_device_info(timeout=5)
+        assert dev["ok"] is False
+        assert "403" in dev["error"]
+
+        ch_res = hv.list_channels(timeout=5)
+        assert ch_res["ok"] is True
+        assert [c["channel"] for c in ch_res["channels"]] == [1, 2]
+        assert ch_res["channels"][0]["source"] == "viewer_probe"
+    finally:
+        srv.shutdown()
+        srv.server_close()
