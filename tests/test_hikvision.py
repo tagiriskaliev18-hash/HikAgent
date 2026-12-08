@@ -236,3 +236,115 @@ def test_sha256_digest_auth_and_viewer_channel_probe() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_hikvision_session_login_cookie_auth() -> None:
+    """Verify Hikvision V4/V5 Web Session Login (/ISAPI/Security/sessionLogin + WebSession cookie)."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import xml.etree.ElementTree as ET
+    from hikagent.hikvision import _encode_hik_session_password
+
+    expected_user = "viewer"
+    expected_pass = "TestPass123+"
+    salt = "ABCDEF123456"
+    challenge = "998877665544"
+    iterations = 100
+    session_id = "sid-test-777"
+    expected_hash = _encode_hik_session_password(expected_user, expected_pass, challenge, iterations, True, salt)
+    fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 60 + b"\xff\xd9"
+
+    class SessionOnlyNvrHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/ISAPI/Security/sessionLogin/capabilities"):
+                body = (
+                    f"<SessionLoginCap><sessionID>{session_id}</sessionID>"
+                    f"<challenge>{challenge}</challenge><iterations>{iterations}</iterations>"
+                    f"<isIrreversible>true</isIrreversible><salt>{salt}</salt>"
+                    f"<sessionIDVersion>2</sessionIDVersion></SessionLoginCap>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            cookie = self.headers.get("Cookie", "")
+            if "WebSession_ok=token999" in cookie:
+                if self.path == "/ISAPI/System/deviceInfo":
+                    body = b"<DeviceInfo><deviceName>Koridory-NVR</deviceName><model>DS-7616NI</model></DeviceInfo>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/ISAPI/Streaming/channels/102/picture":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(fake_jpg)))
+                    self.end_headers()
+                    self.wfile.write(fake_jpg)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            # Reject Digest/Basic completely — only WebSession cookie allowed!
+            body = b"<ResponseStatus><statusString>Unauthorized</statusString></ResponseStatus>"
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Digest realm="DS-7616NI", qop="auth", nonce="n1"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            root = ET.fromstring(raw)
+            u = root.findtext("userName")
+            pw = root.findtext("password")
+            sid = root.findtext("sessionID")
+            if u == expected_user and pw == expected_hash and sid == session_id:
+                body = b"<SessionLogin><statusValue>200</statusValue><statusString>OK</statusString></SessionLogin>"
+                self.send_response(200)
+                self.send_header("Set-Cookie", "WebSession_ok=token999; path=/; HttpOnly")
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), SessionOnlyNvrHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = {
+            "nvr": {
+                **DEFAULT_NVR_TEMPLATE,
+                "host": "127.0.0.1",
+                "port": port,
+                "username": expected_user,
+                "password": expected_pass,
+            }
+        }
+        hv = HikvisionClient(cfg)
+        dev = hv.get_device_info(timeout=5)
+        assert dev["ok"] is True
+        assert dev["device_name"] == "Koridory-NVR"
+
+        jpg, err = hv.fetch_live_jpeg(1, stream="sub", timeout=5)
+        assert err is None
+        assert jpg == fake_jpg
+    finally:
+        srv.shutdown()
+        srv.server_close()

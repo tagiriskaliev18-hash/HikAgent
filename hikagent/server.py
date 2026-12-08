@@ -483,7 +483,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "2.1", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "2.2", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})

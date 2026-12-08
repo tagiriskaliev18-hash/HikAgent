@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,31 @@ def _build_digest_auth_header(
         parts.append(f"nc={nc_val}")
         parts.append(f'cnonce="{cnonce}"')
     return "Digest " + ", ".join(parts)
+
+
+def _encode_hik_session_password(
+    username: str,
+    password: str,
+    challenge: str,
+    iterations: int,
+    is_irreversible: bool,
+    salt: str,
+) -> str:
+    """Compute Hikvision ISAPI /ISAPI/Security/sessionLogin SHA-256 challenge hash."""
+    def _s256(val: str) -> str:
+        return hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+    iters = max(1, int(iterations or 100))
+    if is_irreversible and salt:
+        h = _s256(f"{username}{salt}{password}")
+        h = _s256(f"{h}{challenge}")
+        for _ in range(2, iters):
+            h = _s256(h)
+        return h
+    h = _s256(f"{password}{challenge}")
+    for _ in range(1, iters):
+        h = _s256(h)
+    return h
 
 
 def _extract_hik_xml_error(body: bytes) -> str:
@@ -327,12 +353,93 @@ class HikvisionClient:
             auths = list(exc.headers.get_all("WWW-Authenticate") or []) if exc.headers else []
             return code, body, auths
 
-    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
-        """ISAPI GET with full RFC 7616 SHA-256 + MD5 Digest Auth and Basic Auth fallback."""
-        url = f"{self.base_url}{path}"
-        base_headers = {"User-Agent": "HikAgent/2.1"}
+    def _session_headers(self, base_headers: dict[str, str]) -> dict[str, str]:
+        hdrs = dict(base_headers)
+        cookie = str(getattr(self, "_session_cookie", "") or "")
+        tag = str(getattr(self, "_session_tag", "") or "")
+        if cookie:
+            hdrs["Cookie"] = cookie
+        if tag:
+            hdrs["SessionTag"] = tag
+        return hdrs
 
-        # Reuse last negotiated Digest challenge if available to save a round-trip
+    def _try_session_login(self, timeout: int = 6) -> bool:
+        """Hikvision V4/V5 Web Session Login (/ISAPI/Security/sessionLogin -> WebSession cookie)."""
+        if not self.username or getattr(self, "_session_login_failed", False):
+            return False
+        base_headers = {"User-Agent": "HikAgent/2.2"}
+        rand8 = str(int(time.time() * 1000) % 100000000)
+        q_user = urllib.parse.quote(self.username, safe="")
+        cap_url = f"{self.base_url}/ISAPI/Security/sessionLogin/capabilities?username={q_user}&random={rand8}"
+        try:
+            st, cap_body, _ = self._raw_open(cap_url, base_headers, timeout=timeout)
+            if st != 200 or not cap_body:
+                self._session_login_failed = True
+                return False
+            root = ET.fromstring(cap_body.decode("utf-8", errors="replace"))
+            session_id = _find_text(root, "sessionID")
+            challenge = _find_text(root, "challenge")
+            if not session_id or not challenge:
+                self._session_login_failed = True
+                return False
+            iterations = int(_find_text(root, "iterations", default="100") or 100)
+            is_irr = _find_text(root, "isIrreversible", default="false").lower() == "true"
+            salt = _find_text(root, "salt", default="")
+            ver = _find_text(root, "sessionIDVersion", default="2") or "2"
+
+            enc_pw = _encode_hik_session_password(self.username, self.password, challenge, iterations, is_irr, salt)
+            login_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<SessionLogin>"
+                f"<userName>{_xml_escape(self.username)}</userName>"
+                f"<password>{enc_pw}</password>"
+                f"<sessionID>{_xml_escape(session_id)}</sessionID>"
+                "<isSessionIDValidLongTerm>false</isSessionIDValidLongTerm>"
+                f"<sessionIDVersion>{_xml_escape(ver)}</sessionIDVersion>"
+                "</SessionLogin>"
+            ).encode("utf-8")
+            login_url = f"{self.base_url}/ISAPI/Security/sessionLogin?timeStamp={int(time.time() * 1000)}"
+            req = urllib.request.Request(
+                login_url,
+                data=login_xml,
+                headers={**base_headers, "Content-Type": "application/xml; charset=UTF-8"},
+                method="POST",
+            )
+            with self._opener.open(req, timeout=timeout) as resp:
+                resp_body = resp.read()
+                set_cookies = list(resp.headers.get_all("Set-Cookie") or [])
+                pairs = [c.split(";", 1)[0].strip() for c in set_cookies if "=" in c]
+                cookie_str = "; ".join(pairs)
+                tag = ""
+                try:
+                    lroot = ET.fromstring(resp_body.decode("utf-8", errors="replace"))
+                    tag = _find_text(lroot, "sessionTag", default="")
+                except Exception:
+                    pass
+                if int(resp.status) == 200 and (cookie_str or tag):
+                    self._session_cookie = cookie_str
+                    self._session_tag = tag
+                    return True
+        except Exception:
+            pass
+        self._session_login_failed = True
+        return False
+
+    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
+        """ISAPI GET with WebSession Cookie, RFC 7616 SHA-256/MD5 Digest Auth & Basic Auth fallback."""
+        url = f"{self.base_url}{path}"
+        base_headers = {"User-Agent": "HikAgent/2.2"}
+
+        # 1. Reuse active Hikvision WebSession cookie if already negotiated
+        if getattr(self, "_session_cookie", "") or getattr(self, "_session_tag", ""):
+            st, body, auths = self._raw_open(url, self._session_headers(base_headers), timeout=timeout)
+            if st != 401:
+                return st, body
+            self._session_cookie = ""
+            self._session_tag = ""
+            self._session_login_failed = False
+
+        # 2. Reuse last negotiated Digest challenge if available to save a round-trip
         cached_ch = getattr(self, "_last_digest_challenge", "")
         if cached_ch and self.username:
             nc = int(getattr(self, "_digest_nc", 0)) + 1
@@ -387,6 +494,13 @@ class HikvisionClient:
         if basic_hdrs or not digest_hdrs:
             token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
             st, body, _ = self._raw_open(url, {**base_headers, "Authorization": f"Basic {token}"}, timeout=timeout)
+            last_body = body
+            if st != 401:
+                return st, body
+
+        # Final fallback: Hikvision V4/V5 Web Session Login (/ISAPI/Security/sessionLogin -> WebSession cookie)
+        if self._try_session_login(timeout=min(timeout, 6)):
+            st, body, _ = self._raw_open(url, self._session_headers(base_headers), timeout=timeout)
             return st, body
 
         return 401, last_body
