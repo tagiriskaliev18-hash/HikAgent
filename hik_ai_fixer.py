@@ -40,6 +40,14 @@ BACKUP_DIR_NAME = "_fixer_backups"
 
 PROVIDER_PRESETS: list[dict[str, str]] = [
     {
+        "id": "xerosharc",
+        "label": "XeroSharc Gateway (Claude Sonnet 5.5 / Opus 5.5 / GPT-6.2, ~2 сек) [claude-sonnet-5-5]",
+        "protocol": "openai",
+        "api_base": "https://xerosharc.site/v1",
+        "default_model": "claude-sonnet-5-5",
+        "hint": "claude-sonnet-5-5 (рекомендуется), claude-opus-5-5, claude-haiku-5-5, gpt-6.2-sol, gpt-6.1-sol",
+    },
+    {
         "id": "deepseek",
         "label": "DeepSeek API (быстрая и умная, дёшево) [deepseek-chat]",
         "protocol": "openai",
@@ -1387,7 +1395,21 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Рабочая папка: {work_dir}")
     print(f"Защита: пароли NVR из config.json и API-ключ НЕ отправляются во внешний ИИ.\n")
 
-    if args.setup or not fcfg.get("api_base") or not fcfg.get("model"):
+    env_key = os.environ.get("HIK_FIXER_API_KEY", "").strip()
+    if env_key and (args.setup or not fcfg.get("api_key")):
+        preset0 = PROVIDER_PRESETS[0]
+        fcfg = {
+            "provider": os.environ.get("HIK_FIXER_PROVIDER", "").strip() or preset0["id"],
+            "protocol": os.environ.get("HIK_FIXER_PROTOCOL", "").strip() or preset0["protocol"],
+            "api_base": os.environ.get("HIK_FIXER_API_BASE", "").strip() or preset0["api_base"],
+            "model": os.environ.get("HIK_FIXER_MODEL", "").strip() or preset0["default_model"],
+            "api_key": env_key,
+            "insecure_ssl": bool(fcfg.get("insecure_ssl", False)),
+            "temperature": 0.2,
+        }
+        _save_json_safe(cfg_path, fcfg)
+        print(f"API настроен из HIK_FIXER_API_KEY -> {fcfg['provider']} ({fcfg['model']})\n")
+    elif args.setup or not fcfg.get("api_base") or not fcfg.get("model"):
         fcfg = interactive_setup_api(work_dir)
 
     def _persist_insecure() -> None:

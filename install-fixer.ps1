@@ -127,5 +127,7 @@ if (-not $NoShortcut) {
 
 Write-Host "`nReady! Starting Hikvision AI Fixer..." -ForegroundColor Cyan
 if (-not $NoLaunch) {
-  & $activePython $fixerPy --dir $InstallDir
+  $launchArgs = @($fixerPy, "--dir", $InstallDir)
+  if ($env:HIK_FIXER_AUTO -eq "1") { $launchArgs += "--auto" }
+  & $activePython @launchArgs
 }
