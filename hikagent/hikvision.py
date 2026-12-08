@@ -234,6 +234,7 @@ class HikvisionClient:
         self._auth_lock = threading.Lock()
         self._local = threading.local()
         self._working_stream_ids: dict[tuple[int, str], int] = {}
+        self._direct_clients: dict[tuple[Any, ...], HikvisionClient] = {}
 
     def _find_ffmpeg(self) -> str | None:
         if self.ffmpeg_path_hint and Path(self.ffmpeg_path_hint).is_file():
@@ -263,6 +264,35 @@ class HikvisionClient:
         uri = parsed.path or "/"
         if parsed.query:
             uri = f"{uri}?{parsed.query}"
+
+        # For direct Hikvision / HiWatch ISAPI cameras, reuse full HikvisionClient (Keep-Alive + Digest + WebSession cookie)
+        if parsed.hostname and "/isapi/" in uri.lower():
+            use_https = parsed.scheme.lower() == "https"
+            port = int(parsed.port or (443 if use_https else 80))
+            dkey = (use_https, parsed.hostname, port, u, p)
+            with self._auth_lock:
+                sub = self._direct_clients.get(dkey)
+                if sub is None:
+                    sub = HikvisionClient(
+                        {
+                            "nvr": {
+                                "host": parsed.hostname,
+                                "port": port,
+                                "use_https": use_https,
+                                "username": u,
+                                "password": p,
+                            }
+                        }
+                    )
+                    self._direct_clients[dkey] = sub
+            try:
+                st, data = sub._get(uri, timeout=timeout)
+                if st == 200 and data.startswith(b"\xff\xd8"):
+                    return data
+            except Exception:
+                return None
+            return None
+
         handlers: list[Any] = [urllib.request.ProxyHandler({})]
         if parsed.scheme == "https":
             ctx = ssl.create_default_context()
@@ -324,11 +354,12 @@ class HikvisionClient:
         cam_ip = str(ov.get("ip") or camera_ip or "").strip()
         if cam_ip and cam_ip != self.host:
             for path in (
+                "/ISAPI/Streaming/channels/102/picture",
+                "/ISAPI/Streaming/channels/101/picture",
                 "/cgi-bin/snapshot.cgi",
                 "/cgi-bin/snapshot.cgi?channel=1",
                 "/snap.jpg",
                 "/onvif-http/snapshot?Profile_1",
-                "/ISAPI/Streaming/channels/101/picture",
                 "/images/snapshot.jpg",
             ):
                 data = self._fetch_direct_url_jpeg(f"http://{cam_ip}{path}", ov_user, ov_pass, timeout=min(timeout, 3))
