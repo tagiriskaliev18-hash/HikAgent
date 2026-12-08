@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -143,21 +144,39 @@ def _http_json(
     extra_headers: dict[str, str] | None = None,
     direct: bool = True,
 ) -> tuple[int, Any]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"User-Agent": "HikAgent/1.0"}
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"User-Agent": "HikAgent/2.3"}
     if data is not None:
-        headers["Content-Type"] = "application/json"
+        headers["Content-Type"] = "application/json; charset=utf-8"
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = _DIRECT_OPENER if direct else urllib.request.build_opener()
-    try:
+
+    def _attempt(unverified_ssl: bool) -> tuple[int, Any]:
+        handlers: list[Any] = []
+        if direct:
+            handlers.append(urllib.request.ProxyHandler({}))
+        if url.lower().startswith("https://") and unverified_ssl:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return int(resp.status), json.loads(raw)
+
+    try:
+        return _attempt(False)
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         return int(exc.code), raw
+    except urllib.error.URLError as exc:
+        reason_s = str(getattr(exc, "reason", exc))
+        if url.lower().startswith("https://") and ("CERTIFICATE_VERIFY_FAILED" in reason_s or "SSL" in reason_s.upper()):
+            try:
+                return _attempt(True)
+            except urllib.error.HTTPError as exc2:
+                raw2 = exc2.read().decode("utf-8", errors="replace") if exc2.fp else str(exc2)
+                return int(exc2.code), raw2
+        raise
 
 
 def list_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
@@ -423,7 +442,12 @@ class HikvisionAgent:
         base = self.api_base.rstrip("/")
         if not base:
             return self._offline_tool_fallback(messages[-1]["content"], "API URL не задан", t0)
-        endpoint = base if base.endswith("/chat/completions") else (f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions")
+        if base.endswith("/chat/completions"):
+            endpoint = base
+        elif base.endswith(("/v1", "/openai", "/v1beta/openai")):
+            endpoint = f"{base}/chat/completions"
+        else:
+            endpoint = f"{base}/v1/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         is_local = any(h in base for h in ("127.0.0.1", "localhost", "192.168.", "10."))
         tool_trace: list[dict[str, Any]] = []
@@ -439,7 +463,8 @@ class HikvisionAgent:
             try:
                 status, data = _http_json("POST", endpoint, payload=payload, timeout=90.0, extra_headers=headers, direct=is_local)
                 if status != 200 or not isinstance(data, dict):
-                    return self._offline_tool_fallback(messages[-1]["content"], f"API HTTP {status}", t0)
+                    detail = str(data)[:160] if data else ""
+                    return self._offline_tool_fallback(messages[-1]["content"], f"API HTTP {status} {detail}".strip(), t0)
             except Exception as exc:
                 return self._offline_tool_fallback(messages[-1]["content"], f"API недоступен ({exc})", t0)
 
@@ -474,6 +499,7 @@ class HikvisionAgent:
                     {
                         "role": "tool",
                         "tool_call_id": tc.get("id") or fn_name,
+                        "name": fn_name,
                         "content": json.dumps(result, ensure_ascii=False),
                     }
                 )
