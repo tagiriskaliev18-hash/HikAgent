@@ -425,7 +425,7 @@ class HikvisionAgent:
             return self._offline_tool_fallback(messages[-1]["content"], "API URL не задан", t0)
         endpoint = base if base.endswith("/chat/completions") else (f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions")
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        is_local = any(h in base for h in ("127.0.0.1", "localhost"))
+        is_local = any(h in base for h in ("127.0.0.1", "localhost", "192.168.", "10."))
         tool_trace: list[dict[str, Any]] = []
 
         for _ in range(5):
