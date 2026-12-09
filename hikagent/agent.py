@@ -76,8 +76,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "properties": {
                     "slot": {
                         "type": "string",
-                        "enum": ["morning", "evening", "manual"],
-                        "description": "Слот папки: morning, evening или manual.",
+                        "enum": ["morning", "evening"],
+                        "description": "Папка снимков: morning (Утро) или evening (Вечер).",
                     }
                 },
                 "required": [],
@@ -103,7 +103,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_snapshot_dates",
-            "description": "Показать список дат в архиве снимков (morning/evening/manual) и количество проблем в них.",
+            "description": "Показать список дат в архиве снимков (Утро/Вечер) и количество проблем в них.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -116,7 +116,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "date": {"type": "string", "description": "Дата YYYY-MM-DD (необязательно)."},
-                    "slot": {"type": "string", "description": "morning, evening или manual (необязательно)."},
+                    "slot": {"type": "string", "description": "morning (Утро) или evening (Вечер), необязательно."},
                 },
                 "required": [],
             },
@@ -322,12 +322,12 @@ class HikvisionAgent:
             ch = int(args.get("channel") or 1)
             if not is_nvr_configured(self.cfg):
                 return {"ok": False, "demo_mode": True, "error": "NVR не настроен. Настройте IP/логин/пароль для живого снимка."}
-            return run_capture(self.cfg, slot="manual", channels_filter=[ch], notify=False)
+            return run_capture(self.cfg, slot=None, channels_filter=[ch], notify=False)
 
         if name == "capture_all":
-            slot = str(args.get("slot") or "manual")
-            if slot not in ("morning", "evening", "manual"):
-                slot = "manual"
+            slot = str(args.get("slot") or "").strip() or None
+            if slot not in (None, "morning", "evening"):
+                slot = None
             if not is_nvr_configured(self.cfg):
                 return {"ok": False, "demo_mode": True, "error": "NVR не настроен. Настройте IP/логин/пароль для живого снимка."}
             return run_capture(self.cfg, slot=slot, notify=True)

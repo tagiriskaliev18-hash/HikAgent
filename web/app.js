@@ -60,6 +60,12 @@ function statusLabel(status) {
   return "OFF";
 }
 
+function slotLabelRu(slot) {
+  if (slot === "morning") return "Утро";
+  if (slot === "evening") return "Вечер";
+  return slot || "—";
+}
+
 function applyAiDrawerState() {
   $("workspace").classList.toggle("ai-open", state.aiOpen);
   $("btnToggleAi").classList.toggle("btn-primary", state.aiOpen);
@@ -586,8 +592,6 @@ function fetchOneLiveCard(img) {
     const ch = img.dataset.camCh;
     const ip = img.dataset.camIp || "";
     const name = img.dataset.camName || "";
-    const save = !state.liveSavedKeys.has(key);
-    if (save) state.liveSavedKeys.add(key);
 
     const loader = new Image();
     let done = false;
@@ -612,7 +616,7 @@ function fetchOneLiveCard(img) {
       finish(true);
     };
     loader.onerror = () => finish(false);
-    loader.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${ch}?stream=${state.liveQuality}&save=${save ? 1 : 0}&ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name)}&t=${Date.now()}`;
+    loader.src = `/api/live-frame/${encodeURIComponent(nvrId)}/${ch}?stream=${state.liveQuality}&save=0&ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name)}&t=${Date.now()}`;
   });
 }
 
@@ -791,23 +795,24 @@ async function switchModalSlot(mslot) {
   }
 
   if (mslot === "current") {
-    updateModalContent(cam, `${state.run?.date || "—"} / ${state.run?.slot || "—"}`);
+    updateModalContent(cam, `${state.run?.date || "—"} / ${slotLabelRu(state.run?.slot)}`);
     return;
   }
 
-  const slotKey = mslot === "live_snap" ? "live" : mslot;
+  const slotKey = mslot;
+  const slotTitle = slotLabelRu(slotKey);
   if (!state.selectedDate) return;
   const res = await api(`/api/run?date=${encodeURIComponent(state.selectedDate)}&slot=${encodeURIComponent(slotKey)}&nvr=${encodeURIComponent(nvrId)}`);
   if (!res.ok || !res.run) {
-    showToast(`Снимки «${slotKey}» за ${state.selectedDate} не найдены`);
+    showToast(`Снимки «${slotTitle}» за ${state.selectedDate} не найдены`);
     return;
   }
   const match = (res.run.cameras || []).find((c) => c.channel === cam.channel);
   if (!match) {
-    showToast(`Камера CH ${cam.channel} отсутствует в папке ${slotKey}`);
+    showToast(`Камера CH ${cam.channel} отсутствует в папке «${slotTitle}»`);
     return;
   }
-  updateModalContent(match, `${res.run.date} / ${slotKey}`);
+  updateModalContent(match, `${res.run.date} / ${slotTitle}`);
 }
 
 async function loadState(preserveSelection = false) {
@@ -1137,14 +1142,15 @@ function wireEvents() {
     showToast("Снимаю кадры со всех камер...");
     const res = await api("/api/capture", {
       method: "POST",
-      body: JSON.stringify({ slot: "manual", nvr_id: state.activeNvr }),
+      body: JSON.stringify({ nvr_id: state.activeNvr }),
     });
     $("btnCaptureAll").disabled = false;
     if (!res.ok) {
       showToast(res.error || "Ошибка снимка");
       return;
     }
-    showToast(`Готово: OK ${res.summary?.ok || 0}, Проблем ${(res.summary?.warning || 0) + (res.summary?.offline || 0)}`);
+    const folder = res.slot_folder || slotLabelRu(res.slot);
+    showToast(`Сохранено в ${res.date}/${folder}: OK ${res.summary?.ok || 0}, Проблем ${(res.summary?.warning || 0) + (res.summary?.offline || 0)}`);
     await loadState(false);
   });
 
@@ -1236,14 +1242,13 @@ function wireEvents() {
       body: JSON.stringify({
         nvr_id: state.activeCam.nvr_id || state.activeNvr,
         channel: state.activeCam.channel,
-        slot: "manual",
       }),
     });
     if (!res.ok) {
       showToast(res.error || "Ошибка сохранения фото");
       return;
     }
-    showToast(`Фото CH ${state.activeCam.channel} сохранено в ${res.date}/manual`);
+    showToast(`Фото CH ${state.activeCam.channel} сохранено в ${res.date}/${res.slot_folder || slotLabelRu(res.slot)}`);
     await loadState(true);
     if (!wasLive) {
       const updated = (state.run?.cameras || []).find(

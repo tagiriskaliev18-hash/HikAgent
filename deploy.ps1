@@ -208,7 +208,7 @@ sched = install_tasks(morning, evening)
 print(f"Scheduler ({morning} / {evening}):", "OK" if sched.get("ok") else sched)
 
 if do_capture and cfg.get("nvrs"):
-    rep = run_capture(cfg, slot="manual", notify=False)
+    rep = run_capture(cfg, slot=None, notify=False)
     s = rep.get("summary") or {}
     print(f"Snapshots (JPG only) -> {snap_dir} | total={s.get('total', 0)} OK={s.get('ok', 0)} WARN={s.get('warning', 0)} OFF={s.get('offline', 0)}")
 
@@ -231,7 +231,7 @@ for _ in range(20):
     except Exception:
         pass
 
-url = "http://127.0.0.1:8787/?v=3.0"
+url = "http://127.0.0.1:8787/?v=3.1"
 print(f"Dashboard LIVE -> {url}")
 if do_browser:
     webbrowser.open(url)

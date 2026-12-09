@@ -230,7 +230,7 @@ def _run_chat_loop(cfg: dict[str, Any]) -> int:
             _print_status(cfg)
             continue
         if q == "/capture":
-            res = run_capture(cfg, slot="manual", notify=True)
+            res = run_capture(cfg, slot=None, notify=True)
             print(f"Снимок: ok={res.get('ok')} summary={res.get('summary')} error={res.get('error')}")
             continue
 
@@ -261,7 +261,7 @@ def _launch_ui_server(
     base_port = int(requested_port or cfg.get("ui", {}).get("port") or 8787)
 
     if _is_our_server_running(host, base_port):
-        url = f"http://{host}:{base_port}/?v=3.0"
+        url = f"http://{host}:{base_port}/?v=3.1"
         if open_browser:
             webbrowser.open(url)
         print(f"Hikvision Monitor уже запущен -> {url}")
@@ -283,7 +283,7 @@ def _launch_ui_server(
         print(msg, file=sys.stderr)
         return 1
 
-    url = f"http://{host}:{bound_port}/?v=3.0"
+    url = f"http://{host}:{bound_port}/?v=3.1"
     print(f"Hikvision Monitor запущен -> {url} (Ctrl+C для выхода)")
     if open_browser:
         webbrowser.open(url)
@@ -310,8 +310,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ask = sub.add_parser("ask", help="Задать один вопрос ИИ-агенту и выйти")
     p_ask.add_argument("question", nargs="+")
 
-    p_cap = sub.add_parser("capture", help="Снять кадры со всех камер в папку YYYY-MM-DD/<nvr>/<slot>")
-    p_cap.add_argument("--slot", choices=["morning", "evening", "manual"], default=None)
+    p_cap = sub.add_parser("capture", help="Снять кадры со всех камер в папку YYYY-MM-DD/<IP>/<Утро|Вечер>")
+    p_cap.add_argument("--slot", choices=["morning", "evening"], default=None)
     p_cap.add_argument("--nvr", default="", help="ID конкретного регистратора (по умолчанию — все)")
     p_cap.add_argument("--channel", type=int, default=0)
     p_cap.add_argument("--no-notify", action="store_true")

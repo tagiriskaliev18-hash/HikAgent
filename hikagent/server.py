@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent import HikvisionAgent, list_ollama_models
-from .capture import VALID_SLOTS, list_archive_dates, load_run, run_capture, save_live_frame_photo
+from .capture import VALID_SLOTS, list_archive_dates, load_run, normalize_slot, run_capture, save_live_frame_photo
 from .config import (
     BASE_DIR,
     cfg_for_nvr,
@@ -539,7 +539,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 stream = (qs.get("stream", ["sub"])[0]).strip().lower()
                 if stream not in ("sub", "main"):
                     stream = "sub"
-                save_photo = (qs.get("save_photo", ["1"])[0]).strip() in ("1", "true", "yes")
+                save_photo = (qs.get("save_photo", ["0"])[0]).strip() in ("1", "true", "yes")
                 cam_ip = (qs.get("ip", [""])[0]).strip()
                 cam_name = (qs.get("name", [""])[0]).strip()
                 try:
@@ -588,7 +588,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "3.0", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "3.1", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
@@ -759,9 +759,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 nid = str(body.get("nvr_id") or "").strip()
                 if nid == "all":
                     nid = ""
-                slot = str(body.get("slot") or "manual")
-                if slot not in VALID_SLOTS:
-                    slot = "manual"
+                slot = normalize_slot(body.get("slot"))
                 ch_filter = [int(ch)] if ch else None
                 res = run_capture(cfg, slot=slot, channels_filter=ch_filter, notify=ch_filter is None, nvr_id=nid or None)
                 self._send_json(200 if res.get("ok") else 400, res)

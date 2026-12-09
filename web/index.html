@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Hikvision Monitor — Live-камеры и Снимки</title>
-  <link rel="icon" href="/icon.ico?v=3.0" />
-  <link rel="stylesheet" href="/styles.css?v=3.0" />
+  <link rel="icon" href="/icon.ico?v=3.1" />
+  <link rel="stylesheet" href="/styles.css?v=3.1" />
 </head>
 <body>
   <header class="topbar">
@@ -57,7 +57,7 @@
           <div class="toolbar-left">
             <div class="section-heading">
               <h1>Live-камеры</h1>
-              <span id="liveStateText" class="mono muted small-note">Живое обновление · фото сохраняются в папку даты</span>
+              <span id="liveStateText" class="mono muted small-note">Прямой видеопоток RTSP 25 FPS</span>
             </div>
           </div>
           <div class="toolbar-right">
@@ -86,7 +86,7 @@
           <div class="toolbar-left">
             <div class="section-heading">
               <h1>Снимки по датам</h1>
-              <span id="snapStateText" class="mono muted small-note">Утренний (08:30), вечерний (20:30) и live-архив</span>
+              <span id="snapStateText" class="mono muted small-note">Утренний (08:30) и вечерний (20:30) архив</span>
             </div>
           </div>
           <div class="toolbar-right">
@@ -98,8 +98,6 @@
             <div class="seg-group" role="group" aria-label="Папка снимков">
               <button class="seg-btn active" data-slot="morning" type="button">Утро</button>
               <button class="seg-btn" data-slot="evening" type="button">Вечер</button>
-              <button class="seg-btn" data-slot="manual" type="button">Ручной</button>
-              <button class="seg-btn" data-slot="live" type="button">Live-фото</button>
             </div>
             <div class="seg-group" role="group" aria-label="Фильтр снимков">
               <button class="seg-btn active" data-sfilter="all" type="button">Все <span id="snapAllCnt" class="mono">0</span></button>
@@ -164,7 +162,6 @@
             <button class="seg-btn" data-mslot="current" type="button">Фото</button>
             <button class="seg-btn" data-mslot="morning" type="button">Утро</button>
             <button class="seg-btn" data-mslot="evening" type="button">Вечер</button>
-            <button class="seg-btn" data-mslot="live_snap" type="button">Live-фото</button>
           </div>
           <button id="btnLiveQuality" class="btn btn-ghost btn-xs mono" type="button" title="Переключить поток Sub (быстро) / HD">SUB</button>
           <button class="btn btn-ghost btn-xs" data-close="camModal" type="button">Закрыть</button>
@@ -347,6 +344,6 @@
   </div>
 
   <div id="toastBar" class="toast-bar hidden"></div>
-  <script src="/app.js?v=3.0"></script>
+  <script src="/app.js?v=3.1"></script>
 </body>
 </html>
