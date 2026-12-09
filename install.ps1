@@ -166,7 +166,7 @@ if (-not $activePython) {
   $wg = Get-Command winget -ErrorAction SilentlyContinue
   if ($wg) {
     try {
-      & $wg.Source install -e --id Python.Python.3.11 --silent --accept-package-agreements --accept-source-agreements
+      & $wg.Source install -e --id Python.Python.3.11 --source winget --silent --accept-package-agreements --accept-source-agreements
       $activePython = Find-AllowedPython
     } catch {}
   }
