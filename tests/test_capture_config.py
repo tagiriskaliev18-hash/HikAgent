@@ -91,10 +91,11 @@ def test_run_capture_creates_multi_nvr_dated_folder_and_live_photos(tmp_path: Pa
     assert rep["nvr_id"] == "office"
     assert rep["summary"] == {"total": 2, "ok": 1, "warning": 0, "offline": 1}
 
-    run_dir = tmp_path / "snaps" / rep["date"] / "office" / "morning"
-    assert (run_dir / "report.json").exists()
-    assert (run_dir / "report.md").exists()
-    assert (run_dir / "ch01_Gate.jpg").exists()
+    jpg_dir = tmp_path / "snaps" / rep["date"] / "192.168.1.64" / "morning"
+    meta_dir = tmp_path / "snaps" / rep["date"] / "office" / "morning"
+    assert (meta_dir / "report.json").exists()
+    assert (meta_dir / "report.md").exists()
+    assert (jpg_dir / "ch01_Gate.jpg").exists()
 
     dates = list_archive_dates(tmp_path / "snaps")
     assert len(dates) == 1
@@ -129,6 +130,9 @@ def test_clean_desktop_snapshots_dir_contains_only_jpg_files(tmp_path: Path) -> 
     all_snap_files = [p for p in snaps.rglob("*") if p.is_file()]
     assert len(all_snap_files) >= 2
     assert all(p.suffix.lower() == ".jpg" for p in all_snap_files), f"Non-JPG files found in snapshots_dir: {all_snap_files}"
+    # NVR folder name inside YYYY-MM-DD must be strictly the NVR IP address
+    date_children = [p.name for p in (snaps / rep["date"]).iterdir() if p.is_dir()]
+    assert date_children == ["192.168.1.64"]
 
     # Reports and archive listing still work seamlessly via meta_dir
     assert (meta / "latest_multi.json").is_file()

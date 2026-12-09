@@ -17,8 +17,19 @@ from .notifier import send_windows_toast
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SAFE_NAME_RE = re.compile(r"[^\w\-]+", re.UNICODE)
+_SAFE_HOST_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 VALID_SLOTS = ("morning", "evening", "manual", "live")
 _LIVE_REPORT_LOCK = threading.Lock()
+
+
+def _nvr_snap_folder(nvr: dict[str, Any] | None, fallback_id: str) -> str:
+    """Folder name inside snapshots_dir/YYYY-MM-DD/: strictly the NVR IP/host (e.g. 192.168.1.64)."""
+    host = str((nvr or {}).get("host") or "").strip()
+    if host:
+        clean = _SAFE_HOST_RE.sub("_", host).strip("._")
+        if clean:
+            return clean
+    return fallback_id
 
 
 def infer_slot(now: dt.datetime | None = None) -> str:
@@ -35,6 +46,7 @@ def find_previous_snapshot(
     snapshots_dir: Path,
     channel: int,
     nvr_id: str | None = None,
+    nvr_folder: str | None = None,
     exclude_dir: Path | None = None,
 ) -> Path | None:
     prefix = f"ch{channel:02d}_"
@@ -44,7 +56,12 @@ def find_previous_snapshot(
     for date_dir in snapshots_dir.iterdir():
         if not date_dir.is_dir() or not _DATE_RE.match(date_dir.name):
             continue
-        search_roots = [date_dir / nvr_id] if (nvr_id and (date_dir / nvr_id).is_dir()) else [date_dir]
+        search_roots: list[Path] = []
+        for sub in (nvr_folder, nvr_id):
+            if sub and (date_dir / sub).is_dir() and (date_dir / sub) not in search_roots:
+                search_roots.append(date_dir / sub)
+        if not search_roots:
+            search_roots = [date_dir]
         for root in search_roots:
             for slot_dir in root.iterdir():
                 if not slot_dir.is_dir():
@@ -111,9 +128,10 @@ def _run_capture_single(
     now = dt.datetime.now()
     nvr_id = nvr["id"]
     nvr_name = nvr["name"]
+    nvr_folder = _nvr_snap_folder(nvr, nvr_id)
     snapshots_dir = resolve_snapshots_dir(cfg)
     meta_dir = resolve_meta_dir(cfg)
-    run_dir = snapshots_dir / date_str / nvr_id / chosen_slot
+    run_dir = snapshots_dir / date_str / nvr_folder / chosen_slot
     meta_run_dir = meta_dir / date_str / nvr_id / chosen_slot
     run_dir.mkdir(parents=True, exist_ok=True)
     meta_run_dir.mkdir(parents=True, exist_ok=True)
@@ -167,7 +185,7 @@ def _run_capture_single(
         ch_name = ch.get("name") or f"Камера {ch_num:02d}"
         fname = f"ch{ch_num:02d}_{_safe_slug(ch_name)}.jpg"
         out_jpg = run_dir / fname
-        rel_url = f"/snapshots/{date_str}/{nvr_id}/{chosen_slot}/{fname}"
+        rel_url = f"/snapshots/{date_str}/{nvr_folder}/{chosen_slot}/{fname}"
         cap_time = dt.datetime.now().strftime("%H:%M:%S")
 
         if not ch.get("online", True):
@@ -191,7 +209,7 @@ def _run_capture_single(
             )
             continue
 
-        prev_jpg = find_previous_snapshot(snapshots_dir, ch_num, nvr_id=nvr_id, exclude_dir=run_dir)
+        prev_jpg = find_previous_snapshot(snapshots_dir, ch_num, nvr_id=nvr_id, nvr_folder=nvr_folder, exclude_dir=run_dir)
         try:
             snap_res = hv.capture_snapshot(ch_num, ch.get("stream_id"), out_jpg, camera_ip=ch.get("ip", ""))
         except TypeError:
@@ -410,12 +428,13 @@ def save_live_frame_photo(
     nvr = get_nvr_by_id(cfg, nvr_id)
     nid = nvr["id"] if nvr else (nvr_id or "nvr-1")
     nname = nvr["name"] if nvr else nid
+    nfolder = _nvr_snap_folder(nvr, nid)
     now = dt.datetime.now()
     date_str = now.strftime("%Y-%m-%d")
     ts_compact = now.strftime("%H%M%S")
     snap_dir = resolve_snapshots_dir(cfg)
     meta_dir = resolve_meta_dir(cfg)
-    live_dir = snap_dir / date_str / nid / "live"
+    live_dir = snap_dir / date_str / nfolder / "live"
     meta_live_dir = meta_dir / date_str / nid / "live"
     live_dir.mkdir(parents=True, exist_ok=True)
     meta_live_dir.mkdir(parents=True, exist_ok=True)
@@ -423,7 +442,7 @@ def save_live_frame_photo(
     fname = f"ch{ch_num:02d}_{ts_compact}.jpg"
     out_path = live_dir / fname
     out_path.write_bytes(frame_bytes)
-    rel_url = f"/snapshots/{date_str}/{nid}/live/{fname}"
+    rel_url = f"/snapshots/{date_str}/{nfolder}/live/{fname}"
 
     # Also maintain live/report.json in meta_dir so live photos show up cleanly in UI without cluttering snapshots_dir
     rep_path = meta_live_dir / "report.json"
