@@ -336,6 +336,35 @@ function isImgVisibleInViewport(el) {
   return r.bottom > -80 && r.top < window.innerHeight + 160 && r.width > 0;
 }
 
+let _greenProbeCanvas = null;
+let _greenProbeCtx = null;
+
+function isGreenCorruptFrame(vframe) {
+  // Detects YUV (0,0,0) / DXVA NV12 / H.265+ broken-reference green frames (avg RGB ~ 1, 82, 1)
+  try {
+    if (!_greenProbeCanvas) {
+      _greenProbeCanvas = document.createElement("canvas");
+      _greenProbeCanvas.width = 16;
+      _greenProbeCanvas.height = 12;
+      _greenProbeCtx = _greenProbeCanvas.getContext("2d", { alpha: false, willReadFrequently: true });
+    }
+    if (!_greenProbeCtx) return false;
+    _greenProbeCtx.drawImage(vframe, 0, 0, 16, 12);
+    const data = _greenProbeCtx.getImageData(0, 0, 16, 12).data;
+    let greenPx = 0;
+    const total = 192;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      if (r < 35 && b < 35 && g > 55 && (g - r) > 38 && (g - b) > 38) greenPx += 1;
+    }
+    return greenPx >= Math.floor(total * 0.7);
+  } catch {
+    return false;
+  }
+}
+
 function drawVideoFrameToCanvas(canvas, vframe) {
   const w = vframe.displayWidth || vframe.codedWidth || 640;
   const h = vframe.displayHeight || vframe.codedHeight || 360;
@@ -352,6 +381,7 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
   if (!targets.length || !HAS_WEBCODECS) return;
   const camsArg = targets.map((t) => `${t.nvrId}:${t.channel}`).join(",");
   const url = `/api/live-mux?cams=${encodeURIComponent(camsArg)}&stream=${encodeURIComponent(streamQuality)}&t=${Date.now()}`;
+  const isMultiWall = targets.length > 1;
 
   const slots = targets.map((t) => ({
     ...t,
@@ -360,6 +390,10 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
     gotKey: false,
     failed: false,
     errCount: 0,
+    greenCount: 0,
+    totalDecoded: 0,
+    retriedSoftware: false,
+    lastCfgObj: null,
     pendingChunks: [],
     framesInSec: 0,
     fpsWindowStart: performance.now(),
@@ -372,7 +406,11 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
       if (!isKey) return;
       slot.gotKey = true;
     }
-    if (!isKey && slot.decoder.decodeQueueSize > 4) return;
+    if (!isKey && slot.decoder.decodeQueueSize > 10) {
+      // Never feed orphaned P-frames after a drop: resync cleanly on next IDR keyframe
+      slot.gotKey = false;
+      return;
+    }
     try {
       slot.decoder.decode(
         new EncodedVideoChunk({
@@ -391,24 +429,37 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
     slot.failed = true;
     try { if (slot.decoder && slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
     slot.decoder = null;
+    if (slot.canvas) slot.canvas.classList.add("hidden");
     if (typeof onTargetFallback === "function") onTargetFallback(slot);
   };
 
-  const configureSlot = async (slot, cfgObj) => {
+  const configureSlot = async (slot, cfgObj, forceSoftware = false) => {
     if (slot.failed || slot.configuring || abortCtrl.signal.aborted) return;
     slot.configuring = true;
+    slot.lastCfgObj = cfgObj;
     try {
       const rawCodec = (cfgObj.raw_codec || "h264").toLowerCase();
-      const candidates = rawCodec === "h265"
-        ? [
-            { codec: cfgObj.codec || "hev1.1.6.L93.B0", optimizeForLatency: true, hevc: { format: "annexb" } },
-            { codec: "hvc1.1.6.L93.B0", optimizeForLatency: true, hevc: { format: "annexb" } },
-          ]
-        : [
-            { codec: cfgObj.codec || "avc1.42e01e", optimizeForLatency: true, avc: { format: "annexb" } },
-            { codec: "avc1.4d001f", optimizeForLatency: true, avc: { format: "annexb" } },
-            { codec: "avc1.640028", optimizeForLatency: true, avc: { format: "annexb" } },
-          ];
+      // On Windows Intel/AMD iGPU, D3D11 DXVA often caps concurrent hardware decoders at 3-4 streams
+      // and outputs green NV12 frames on cameras 4+. Software H.264 on sub-streams has zero cap and zero green bugs.
+      const preferSwH264 = forceSoftware || (rawCodec !== "h265" && (isMultiWall || streamQuality === "sub"));
+      const h264Codecs = [cfgObj.codec || "avc1.42e01e", "avc1.4d001f", "avc1.640028"];
+      const h265Codecs = [cfgObj.codec || "hev1.1.6.L93.B0", "hvc1.1.6.L93.B0"];
+      const candidates = [];
+      if (rawCodec === "h265") {
+        const accelOrder = forceSoftware ? ["prefer-software", "no-preference"] : ["no-preference", "prefer-software"];
+        for (const hw of accelOrder) {
+          for (const c of h265Codecs) {
+            candidates.push({ codec: c, hardwareAcceleration: hw, optimizeForLatency: true, hevc: { format: "annexb" } });
+          }
+        }
+      } else {
+        const accelOrder = preferSwH264 ? ["prefer-software", "no-preference"] : ["no-preference", "prefer-software"];
+        for (const hw of accelOrder) {
+          for (const c of h264Codecs) {
+            candidates.push({ codec: c, hardwareAcceleration: hw, optimizeForLatency: true, avc: { format: "annexb" } });
+          }
+        }
+      }
       let chosenCfg = null;
       for (const cand of candidates) {
         try {
@@ -430,6 +481,28 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
         output: (vframe) => {
           try {
             if (!abortCtrl.signal.aborted && slot.canvas && slot.canvas.isConnected) {
+              slot.totalDecoded += 1;
+              const shouldProbe = slot.totalDecoded <= 12 || slot.greenCount > 0 || (slot.totalDecoded % 8 === 0);
+              if (shouldProbe && isGreenCorruptFrame(vframe)) {
+                slot.greenCount += 1;
+                if (slot.greenCount === 3 && !slot.retriedSoftware && slot.lastCfgObj) {
+                  slot.retriedSoftware = true;
+                  slot.configured = false;
+                  slot.gotKey = false;
+                  const oldDec = slot.decoder;
+                  slot.decoder = null;
+                  setTimeout(() => {
+                    try { if (oldDec && oldDec.state !== "closed") oldDec.close(); } catch {}
+                    configureSlot(slot, slot.lastCfgObj, true);
+                  }, 0);
+                } else if (slot.greenCount >= 6) {
+                  // Stream codec (e.g. Hikvision H.265+ Smart Codec) cannot be decoded cleanly by browser WebCodecs:
+                  // switch just this camera seamlessly to crisp NVR-decoded HTTP Keep-Alive Live.
+                  setTimeout(() => failSlot(slot), 0);
+                }
+                return;
+              }
+              slot.greenCount = 0;
               drawVideoFrameToCanvas(slot.canvas, vframe);
               slot.errCount = 0;
               slot.framesInSec += 1;
@@ -453,11 +526,10 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
           if (slot.errCount >= 3) {
             failSlot(slot);
           } else {
-            // Recreate decoder cleanly and resync on next keyframe
             slot.configured = false;
             try { if (slot.decoder && slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
             slot.decoder = null;
-            configureSlot(slot, cfgObj);
+            configureSlot(slot, cfgObj, true);
           }
         },
       });
@@ -515,15 +587,27 @@ async function runBinaryMuxStream(targets, streamQuality, abortCtrl, onDecoderCr
         if (msgType === 1) {
           try {
             const cfgObj = JSON.parse(new TextDecoder().decode(payload));
-            configureSlot(slot, cfgObj);
+            const sameCfg =
+              slot.configured &&
+              !slot.configuring &&
+              slot.lastCfgObj &&
+              slot.lastCfgObj.codec === cfgObj.codec &&
+              slot.lastCfgObj.raw_codec === cfgObj.raw_codec;
+            if (!sameCfg) configureSlot(slot, cfgObj);
           } catch {}
         } else if (msgType === 2) {
           const isKey = (flags & 1) !== 0;
           const copyBytes = payload.slice();
           if (slot.configuring || !slot.configured) {
-            if (isKey) slot.pendingChunks = [{ isKey: true, tsMs, bytes: copyBytes }];
-            else if (slot.pendingChunks.length > 0 && slot.pendingChunks.length < 8) {
-              slot.pendingChunks.push({ isKey: false, tsMs, bytes: copyBytes });
+            if (isKey) {
+              slot.pendingChunks = [{ isKey: true, tsMs, bytes: copyBytes }];
+            } else if (slot.pendingChunks.length > 0) {
+              if (slot.pendingChunks.length < 24) {
+                slot.pendingChunks.push({ isKey: false, tsMs, bytes: copyBytes });
+              } else {
+                // Overflowed while configuring: drop whole GOP so we wait for next clean IDR keyframe
+                slot.pendingChunks = [];
+              }
             }
             continue;
           }
@@ -579,8 +663,11 @@ function startRtspWallStream(gen) {
     abortCtrl,
     (key, dec) => state.liveDecoders.set(key, dec),
     (slot) => {
+      if (slot.canvas) slot.canvas.classList.add("hidden");
       state.liveRtspActiveKeys.delete(slot.key);
       state.liveRtspFallbackKeys.add(slot.key);
+      state.liveBackoffUntil.delete(slot.key);
+      if (slot.timeEl) slot.timeEl.textContent = "LIVE";
     }
   );
 }

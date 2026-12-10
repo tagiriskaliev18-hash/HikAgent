@@ -45,8 +45,8 @@ if ($Clean) {
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "SilentlyContinue"
   try {
-    Get-NetTCPConnection -LocalPort 8787 -State Listen | ForEach-Object {
-      if ($_.OwningProcess -gt 0) { Stop-Process -Id $_.OwningProcess -Force }
+    Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
+      if ($_.OwningProcess -gt 0) { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
     }
     Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
       Where-Object { $_.CommandLine -like "*HikAgent*" -or $_.CommandLine -like "*hikagent*" -or $_.CommandLine -like "*hik_ai_fixer*" } |
@@ -72,10 +72,17 @@ if ($Clean) {
   }
 }
 
-# 2. Install/update HikAgent v3.0 via install.ps1
-Write-Host "`n[2/4] Installing HikAgent v3.0 ($CommitSha)..." -ForegroundColor Cyan
-$refPath = if ($CommitSha -eq "main") { "refs/heads/main" } else { $CommitSha }
-$installUrl = "https://raw.githubusercontent.com/tagiriskaliev18-hash/HikAgent/$CommitSha/install.ps1"
+# 2. Install/update HikAgent via install.ps1 (resolve latest main SHA automatically to bypass CDN cache)
+$resolvedSha = $CommitSha
+if ($CommitSha -eq "main") {
+  try {
+    $apiResp = Invoke-RestMethod -Uri "https://api.github.com/repos/tagiriskaliev18-hash/HikAgent/commits/main" -Headers @{ "User-Agent" = "HikAgent-Deployer" } -TimeoutSec 15
+    if ($apiResp -and $apiResp.sha) { $resolvedSha = [string]$apiResp.sha }
+  } catch {}
+}
+Write-Host "`n[2/4] Installing HikAgent v3.2 ($resolvedSha)..." -ForegroundColor Cyan
+$refPath = if ($resolvedSha -eq "main") { "refs/heads/main" } else { $resolvedSha }
+$installUrl = "https://raw.githubusercontent.com/tagiriskaliev18-hash/HikAgent/$resolvedSha/install.ps1"
 $zipUrl = "https://github.com/tagiriskaliev18-hash/HikAgent/archive/$refPath.zip"
 
 & ([scriptblock]::Create((Invoke-WebRequest -Uri $installUrl -UseBasicParsing -TimeoutSec 45).Content)) `
@@ -231,7 +238,7 @@ for _ in range(20):
     except Exception:
         pass
 
-url = "http://127.0.0.1:8787/?v=3.1"
+url = "http://127.0.0.1:8787/?v=3.2"
 print(f"Dashboard LIVE -> {url}")
 if do_browser:
     webbrowser.open(url)

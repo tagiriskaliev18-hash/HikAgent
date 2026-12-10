@@ -261,7 +261,7 @@ def _launch_ui_server(
     base_port = int(requested_port or cfg.get("ui", {}).get("port") or 8787)
 
     if _is_our_server_running(host, base_port):
-        url = f"http://{host}:{base_port}/?v=3.1"
+        url = f"http://{host}:{base_port}/?v=3.2"
         if open_browser:
             webbrowser.open(url)
         print(f"Hikvision Monitor уже запущен -> {url}")
@@ -283,7 +283,7 @@ def _launch_ui_server(
         print(msg, file=sys.stderr)
         return 1
 
-    url = f"http://{host}:{bound_port}/?v=3.1"
+    url = f"http://{host}:{bound_port}/?v=3.2"
     print(f"Hikvision Monitor запущен -> {url} (Ctrl+C для выхода)")
     if open_browser:
         webbrowser.open(url)

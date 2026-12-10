@@ -18,6 +18,9 @@ from hikagent.rtsp_stream import (
     MSG_FRAME,
     RtpVideoDepacketizer,
     START_CODE,
+    _RtspChannelWorker,
+    _Subscriber,
+    h265_codec_string_from_sps,
     parse_sdp_video_track,
 )
 from hikagent.server import create_server
@@ -230,3 +233,49 @@ def test_rtsp_over_tcp_to_live_mux_endpoint(tmp_path: Path) -> None:
         srv.shutdown()
         srv.server_close()
         rtsp_sock.close()
+
+
+def test_green_frame_prevention_invariants() -> None:
+    """Verify HEVC RBSP parsing, canonical SPS/PPS ordering, RTP seq gap discard, and lossless shared-queue behavior."""
+    import queue
+
+    # 1. HEVC SPS containing 0x00 0x00 0x03 emulation prevention bytes must decode level_idc=93 (not 0x00)
+    # RBSP: [hdr0, hdr1, vps_flags, profile_idc=1, compat(4 bytes: 60 00 00 00), constraint(6 bytes: B0 00 00 00 00 00), level_idc=93]
+    hevc_sps_ebsp = bytes([0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 93])
+    assert h265_codec_string_from_sps(hevc_sps_ebsp) == "hev1.1.6.L93.B0"
+
+    # 2. Keyframe without SPS/PPS must be skipped; once SPS/PPS arrive, output must be strictly SPS -> PPS -> SEI -> IDR
+    depack = RtpVideoDepacketizer(codec="h264")
+    assert depack.feed_rtp(_rtp_pkt(96, 1, 1000, True, b"\x65ORPHAN_IDR"), expected_pt=96) == []
+
+    sps = b"\x67\x4d\x00\x1f\x96\x54"
+    pps = b"\x68\xee\x3c\x80"
+    sei = b"\x06\x05\x01\x02"
+    idr = b"\x65REAL_IDR"
+    assert depack.feed_rtp(_rtp_pkt(96, 2, 2000, False, sei), expected_pt=96) == []
+    assert depack.feed_rtp(_rtp_pkt(96, 3, 2000, False, sps), expected_pt=96) == []
+    assert depack.feed_rtp(_rtp_pkt(96, 4, 2000, False, pps), expected_pt=96) == []
+    out = depack.feed_rtp(_rtp_pkt(96, 5, 2000, True, idr), expected_pt=96)
+    assert len(out) == 1
+    au, is_key, _ = out[0]
+    assert is_key is True
+    assert au == START_CODE + sps + START_CODE + pps + START_CODE + sei + START_CODE + idr
+
+    # 3. Missing middle RTP fragment (seq gap inside FU-A) must discard corrupt frame instead of emitting partial bytes
+    fua_start = bytes([0x7C, 0x85]) + b"PART1"
+    fua_end = bytes([0x7C, 0x45]) + b"PART3"
+    assert depack.feed_rtp(_rtp_pkt(96, 10, 5000, False, fua_start), expected_pt=96) == []
+    # seq jumps 10 -> 12 (packet 11 lost)
+    assert depack.feed_rtp(_rtp_pkt(96, 12, 5000, True, fua_end), expected_pt=96) == []
+
+    # 4. Shared out_q overflow must NEVER evict another camera's frames and MUST reset sub.got_keyframe=False
+    shared_q: queue.Queue[tuple[int, int, int, int, bytes]] = queue.Queue(maxsize=1)
+    shared_q.put_nowait((MSG_FRAME, 0, 1, 0, b"CAM0_KEYFRAME"))
+    worker = _RtspChannelWorker("127.0.0.1", 554, "admin", "pw", ["rtsp://127.0.0.1:554/1"])
+    sub1 = _Subscriber(cam_idx=1, out_q=shared_q, got_config=True, got_keyframe=True)
+    ok = worker._push_to_sub(sub1, MSG_FRAME, 0, 40, b"CAM1_DELTA")
+    assert ok is False
+    assert sub1.got_keyframe is False  # forces clean resync on next IDR instead of green P-frame!
+    # Camera 0's frame must remain intact in shared_q!
+    preserved = shared_q.get_nowait()
+    assert preserved[1] == 0 and preserved[4] == b"CAM0_KEYFRAME"

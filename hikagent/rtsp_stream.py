@@ -87,21 +87,40 @@ def _build_rtsp_auth(challenge: str, method: str, uri: str, username: str, passw
     return f"Basic {tok}"
 
 
+def _strip_emulation_prevention(data: bytes) -> bytes:
+    """Convert NAL unit bytes to RBSP by stripping H.264/H.265 0x00 0x00 0x03 emulation prevention bytes."""
+    out = bytearray()
+    n = len(data)
+    i = 0
+    while i < n:
+        if i + 2 < n and data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 3:
+            out.append(0)
+            out.append(0)
+            i += 3
+        else:
+            out.append(data[i])
+            i += 1
+    return bytes(out)
+
+
 def h264_codec_string_from_sps(sps: bytes) -> str:
-    if len(sps) >= 4:
-        return f"avc1.{sps[1]:02x}{sps[2]:02x}{sps[3]:02x}"
+    rbsp = _strip_emulation_prevention(sps) if sps else b""
+    if len(rbsp) >= 4:
+        return f"avc1.{rbsp[1]:02x}{rbsp[2]:02x}{rbsp[3]:02x}"
     return "avc1.42e01e"
 
 
 def h265_codec_string_from_sps(sps: bytes) -> str:
-    # Standard HEVC WebCodecs codec string (Main profile, Level 3.1/4.0 compatible)
-    if len(sps) >= 15:
-        profile_space = (sps[3] >> 6) & 0x03
-        tier_flag = "H" if ((sps[3] >> 5) & 0x01) else "L"
-        profile_idc = sps[3] & 0x1F
-        level_idc = sps[14]
+    # Standard HEVC WebCodecs codec string (strip 0x00 0x00 0x03 before reading profile/tier/level)
+    rbsp = _strip_emulation_prevention(sps) if sps else b""
+    if len(rbsp) >= 15:
+        profile_space = (rbsp[3] >> 6) & 0x03
+        tier_flag = "H" if ((rbsp[3] >> 5) & 0x01) else "L"
+        profile_idc = rbsp[3] & 0x1F
+        level_idc = rbsp[14]
         space_str = ["", "A", "B", "C"][profile_space]
-        return f"hev1.{space_str}{profile_idc}.6.{tier_flag}{level_idc}.B0"
+        if 1 <= profile_idc <= 10 and 30 <= level_idc <= 186:
+            return f"hev1.{space_str}{profile_idc}.6.{tier_flag}{level_idc}.B0"
     return "hev1.1.6.L93.B0"
 
 
@@ -220,6 +239,8 @@ class RtpVideoDepacketizer:
         self._cur_ts: int | None = None
         self._cur_nals: list[bytes] = []
         self._base_rtp_ts: int | None = None
+        self._last_seq: int | None = None
+        self._au_corrupt: bool = False
 
     def _rtp_ts_to_ms(self, rtp_ts: int) -> int:
         if self._base_rtp_ts is None:
@@ -317,6 +338,8 @@ class RtpVideoDepacketizer:
         return []
 
     def _flush_au(self) -> tuple[bytes, bool, int] | None:
+        was_corrupt = self._au_corrupt
+        self._au_corrupt = False
         if not self._cur_nals or self._cur_ts is None:
             self._cur_nals.clear()
             return None
@@ -326,9 +349,7 @@ class RtpVideoDepacketizer:
 
         is_key = False
         has_vcl = False
-        has_sps = False
-        has_pps = False
-        has_vps = False
+        non_param_nals: list[bytes] = []
 
         for nal in nals:
             if not nal:
@@ -338,50 +359,58 @@ class RtpVideoDepacketizer:
                 if nt == 7:
                     self.sps = nal
                     self.codec_string = h264_codec_string_from_sps(nal)
-                    has_sps = True
                 elif nt == 8:
                     self.pps = nal
-                    has_pps = True
                 elif nt == 5:
                     is_key = True
                     has_vcl = True
+                    non_param_nals.append(nal)
                 elif nt in (1, 2, 3, 4):
                     has_vcl = True
+                    non_param_nals.append(nal)
+                else:
+                    non_param_nals.append(nal)
             else:
                 if len(nal) < 2:
                     continue
                 nt = (nal[0] >> 1) & 0x3F
                 if nt == 32:
                     self.vps = nal
-                    has_vps = True
                 elif nt == 33:
                     self.sps = nal
                     self.codec_string = h265_codec_string_from_sps(nal)
-                    has_sps = True
                 elif nt == 34:
                     self.pps = nal
-                    has_pps = True
                 elif 16 <= nt <= 21:
                     is_key = True
                     has_vcl = True
+                    non_param_nals.append(nal)
                 elif nt <= 15:
                     has_vcl = True
+                    non_param_nals.append(nal)
+                else:
+                    non_param_nals.append(nal)
 
-        if not has_vcl:
+        if was_corrupt or not has_vcl:
+            return None
+
+        # Never emit a keyframe before SPS+PPS are known (prevents WebCodecs green/corrupt decode)
+        if is_key and (not self.sps or not self.pps):
             return None
 
         buf = bytearray()
         if is_key:
-            if self.codec == "h265" and self.vps and not has_vps:
+            # Always place parameter sets in canonical order at the start of every keyframe AU
+            if self.codec == "h265" and self.vps:
                 buf.extend(START_CODE)
                 buf.extend(self.vps)
-            if self.sps and not has_sps:
+            if self.sps:
                 buf.extend(START_CODE)
                 buf.extend(self.sps)
-            if self.pps and not has_pps:
+            if self.pps:
                 buf.extend(START_CODE)
                 buf.extend(self.pps)
-        for nal in nals:
+        for nal in non_param_nals:
             if nal:
                 buf.extend(START_CODE)
                 buf.extend(nal)
@@ -401,6 +430,7 @@ class RtpVideoDepacketizer:
         cc = b0 & 0x0F
         ext = bool(b0 & 0x10)
         pad = bool(b0 & 0x20)
+        seq = struct.unpack("!H", rtp_packet[2:4])[0]
         rtp_ts = struct.unpack("!I", rtp_packet[4:8])[0]
 
         off = 12 + 4 * cc
@@ -419,10 +449,22 @@ class RtpVideoDepacketizer:
 
         payload = rtp_packet[off:end]
         out: list[tuple[bytes, bool, int]] = []
-        if self._cur_ts is not None and rtp_ts != self._cur_ts and self._cur_nals:
-            flushed = self._flush_au()
-            if flushed:
-                out.append(flushed)
+        seq_gap = self._last_seq is not None and seq != ((self._last_seq + 1) & 0xFFFF)
+        self._last_seq = seq
+
+        if self._cur_ts is not None and rtp_ts != self._cur_ts:
+            if self._cur_nals:
+                flushed = self._flush_au()
+                if flushed:
+                    out.append(flushed)
+            self._fu_active = False
+            self._fu_buf.clear()
+            self._au_corrupt = False
+        elif seq_gap and self._fu_active:
+            # Missing RTP fragment inside current FU-A/FU: discard partial NAL & mark AU corrupt
+            self._fu_active = False
+            self._fu_buf.clear()
+            self._au_corrupt = True
         self._cur_ts = rtp_ts
 
         nals = self._extract_h265_nals(payload) if self.codec == "h265" else self._extract_h264_nals(payload)
@@ -559,13 +601,11 @@ class _RtspChannelWorker:
                 self._started = True
                 self._thread.start()
             if self._last_codec_json:
-                self._push_to_sub(sub, MSG_CONFIG, 0, 0, self._last_codec_json)
-                sub.got_config = True
+                sub.got_config = self._push_to_sub(sub, MSG_CONFIG, 0, 0, self._last_codec_json)
             if self._last_keyframe is not None and self._deltas_since_key == 0:
                 kf_bytes, kf_ts = self._last_keyframe
                 flags = 1 | (2 if self._last_raw_codec == "h265" else 0)
-                self._push_to_sub(sub, MSG_FRAME, flags, kf_ts, kf_bytes)
-                sub.got_keyframe = True
+                sub.got_keyframe = self._push_to_sub(sub, MSG_FRAME, flags, kf_ts, kf_bytes)
             elif self._last_error:
                 self._push_to_sub(sub, MSG_ERROR, 0, 0, self._last_error.encode("utf-8"))
         return sub
@@ -575,22 +615,19 @@ class _RtspChannelWorker:
             if sub in self._subs:
                 self._subs.remove(sub)
 
-    def _push_to_sub(self, sub: _Subscriber, msg_type: int, flags: int, ts_ms: int, payload: bytes) -> None:
+    def _push_to_sub(self, sub: _Subscriber, msg_type: int, flags: int, ts_ms: int, payload: bytes) -> bool:
         item = (msg_type, sub.cam_idx, flags, ts_ms, payload)
         try:
             sub.out_q.put_nowait(item)
+            return True
         except queue.Full:
-            # Drop oldest delta frame if slow consumer; preserve keyframes & config
-            if msg_type == MSG_FRAME and not (flags & 1):
-                return
-            try:
-                sub.out_q.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                sub.out_q.put_nowait(item)
-            except queue.Full:
-                pass
+            # Never evict from shared out_q (would corrupt other cameras in the mux stream!).
+            # Instead, invalidate this subscriber's GOP so it cleanly resyncs on the next complete IDR keyframe.
+            if msg_type == MSG_FRAME:
+                sub.got_keyframe = False
+            elif msg_type == MSG_CONFIG:
+                sub.got_config = False
+            return False
 
     def _broadcast_config(self, codec_str: str, raw_codec: str) -> None:
         import json
@@ -601,8 +638,7 @@ class _RtspChannelWorker:
             self._last_raw_codec = raw_codec
             self._last_error = ""
             for sub in list(self._subs):
-                self._push_to_sub(sub, MSG_CONFIG, 0, 0, payload)
-                sub.got_config = True
+                sub.got_config = self._push_to_sub(sub, MSG_CONFIG, 0, 0, payload)
 
     def _broadcast_frame(self, au: bytes, is_key: bool, ts_ms: int, raw_codec: str) -> None:
         flags = (1 if is_key else 0) | (2 if raw_codec == "h265" else 0)
@@ -614,13 +650,13 @@ class _RtspChannelWorker:
                 self._deltas_since_key += 1
             for sub in list(self._subs):
                 if not sub.got_config and self._last_codec_json:
-                    self._push_to_sub(sub, MSG_CONFIG, 0, 0, self._last_codec_json)
-                    sub.got_config = True
+                    sub.got_config = self._push_to_sub(sub, MSG_CONFIG, 0, 0, self._last_codec_json)
                 if not sub.got_keyframe:
                     if not is_key:
                         continue
-                    sub.got_keyframe = True
-                self._push_to_sub(sub, MSG_FRAME, flags, ts_ms, au)
+                    sub.got_keyframe = self._push_to_sub(sub, MSG_FRAME, flags, ts_ms, au)
+                else:
+                    self._push_to_sub(sub, MSG_FRAME, flags, ts_ms, au)
 
     def _broadcast_error(self, msg: str) -> None:
         payload = msg.encode("utf-8", errors="replace")

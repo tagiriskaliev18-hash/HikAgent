@@ -359,7 +359,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                     pass
                 return
 
-            out_q: queue.Queue[tuple[int, int, int, int, bytes]] = queue.Queue(maxsize=128)
+            out_q: queue.Queue[tuple[int, int, int, int, bytes]] = queue.Queue(maxsize=1024)
             active_subs: list[tuple[Any, Any]] = []
             try:
                 self.wfile.write(pack_mux_packet(MSG_HEARTBEAT, 0, 0, 0, b""))
@@ -588,7 +588,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "3.1", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "3.2", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
