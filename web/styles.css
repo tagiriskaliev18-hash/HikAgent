@@ -479,6 +479,75 @@ body {
 }
 .cam-card.is-warn { border-color: rgba(245, 158, 11, 0.6); }
 .cam-card.is-off { border-color: rgba(239, 68, 68, 0.65); }
+.cam-card.is-no-rec {
+  border-color: rgba(239, 68, 68, 0.85);
+  box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.35);
+}
+
+.metric-chip-btn {
+  cursor: pointer;
+  color: var(--text);
+  font: inherit;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.metric-chip-btn:hover {
+  border-color: rgba(0, 245, 255, 0.45);
+  background: rgba(255, 255, 255, 0.05);
+}
+.metric-chip-btn.is-danger {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+}
+
+.rec-alert-banner {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.11);
+  color: #fecaca;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rec-alert-banner strong { color: #fff; }
+
+.cam-rec-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(9, 9, 15, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+.cam-rec-badge.rec-ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #bbf7d0;
+}
+.cam-rec-badge.rec-idle {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+.cam-rec-badge.rec-no {
+  background: rgba(127, 29, 29, 0.92);
+  border-color: rgba(248, 113, 113, 0.85);
+  color: #ffffff;
+}
 
 .cam-frame {
   position: relative;
@@ -647,7 +716,13 @@ body {
   border-radius: 6px;
   border: 1px solid var(--border);
   font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
+}
+.msg-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .msg-user {
   align-self: flex-end;

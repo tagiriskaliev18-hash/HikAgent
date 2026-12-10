@@ -348,3 +348,109 @@ def test_hikvision_session_login_cookie_auth() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_archive_recording_check_detects_online_not_recording_and_idle() -> None:
+    """Verify ISAPI archive check (/System/time + /record/tracks + POST /ContentMgmt/search) catches cameras online without recording."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import xml.etree.ElementTree as ET
+
+    class ArchiveNvrHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send_xml(self, code: int, xml_str: str) -> None:
+            b = xml_str.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self) -> None:
+            if self.path == "/ISAPI/System/time":
+                self._send_xml(200, "<Time><localTime>2026-12-10T11:55:00+05:00</localTime></Time>")
+                return
+            if self.path == "/ISAPI/ContentMgmt/Storage/hdd":
+                self._send_xml(200, "<hddList><hdd><id>1</id><hddName>HDD 1</hddName><status>ok</status><capacity>4000000</capacity><freeSpace>500000</freeSpace></hdd></hddList>")
+                return
+            if self.path == "/ISAPI/ContentMgmt/record/tracks":
+                self._send_xml(
+                    200,
+                    "<TrackList>"
+                    "<Track><id>101</id><enable>true</enable><actionRecordingMode>CMR</actionRecordingMode></Track>"
+                    "<Track><id>201</id><enable>true</enable><actionRecordingMode>MOTION</actionRecordingMode></Track>"
+                    "<Track><id>301</id><enable>false</enable></Track>"
+                    "</TrackList>",
+                )
+                return
+            self._send_xml(404, "<ResponseStatus/>")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            root = ET.fromstring(raw)
+            tid = ""
+            for el in root.iter():
+                if el.tag.endswith("trackID") and el.text:
+                    tid = el.text.strip()
+                    break
+
+            # CH 1 (track 101): actively recording right now (UTC 06:54Z == local 11:54+05:00 -> 1 min ago!)
+            if tid == "101":
+                self._send_xml(
+                    200,
+                    "<CMSearchResult><numOfMatches>1</numOfMatches><responseStatusStrg>OK</responseStatusStrg>"
+                    "<matchList><searchMatchItem><trackID>101</trackID>"
+                    "<timeSpan><startTime>2026-12-10T06:00:00Z</startTime><endTime>2026-12-10T06:54:00Z</endTime></timeSpan>"
+                    "</searchMatchItem></matchList></CMSearchResult>",
+                )
+                return
+            # CH 2 (track 201): recorded earlier today (local-time-as-Z quirk: 09:30Z -> 145 min ago -> idle!)
+            if tid == "201":
+                self._send_xml(
+                    200,
+                    "<CMSearchResult><numOfMatches>1</numOfMatches><responseStatusStrg>OK</responseStatusStrg>"
+                    "<matchList><searchMatchItem><trackID>201</trackID>"
+                    "<timeSpan><startTime>2026-12-10T09:00:00Z</startTime><endTime>2026-12-10T09:30:00Z</endTime></timeSpan>"
+                    "</searchMatchItem></matchList></CMSearchResult>",
+                )
+                return
+            # CH 3 (track 301): ONLINE camera, yet 0 matches & disabled -> online_not_recording!
+            self._send_xml(200, "<CMSearchResult><numOfMatches>0</numOfMatches><responseStatusStrg>NO MATCHES</responseStatusStrg></CMSearchResult>")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ArchiveNvrHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = {"nvr": {**DEFAULT_NVR_TEMPLATE, "host": "127.0.0.1", "port": port, "username": "admin", "password": "pw"}}
+        hv = HikvisionClient(cfg)
+        channels = [
+            {"channel": 1, "name": "Gate", "ip": "10.0.0.1", "online": True},
+            {"channel": 2, "name": "Corridor", "ip": "10.0.0.2", "online": True},
+            {"channel": 3, "name": "Lobby", "ip": "10.0.0.3", "online": True},
+        ]
+        res = hv.check_archive_recording(channels=channels, window_hours=24, active_threshold_min=15, timeout=5)
+        assert res["ok"] is True
+        assert res["hdd_healthy"] is True
+        assert res["summary"] == {
+            "total": 3,
+            "recording": 1,
+            "idle": 1,
+            "not_recording": 1,
+            "unknown": 0,
+            "online_not_recording": 1,
+        }
+        by_ch = {c["channel"]: c for c in res["channels"]}
+        assert by_ch[1]["status"] == "recording"
+        assert by_ch[1]["minutes_ago"] == 1
+        assert by_ch[1]["online_not_recording"] is False
+        assert by_ch[2]["status"] == "idle"
+        assert by_ch[2]["online_not_recording"] is False
+        assert by_ch[3]["status"] == "not_recording"
+        assert by_ch[3]["online_not_recording"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()

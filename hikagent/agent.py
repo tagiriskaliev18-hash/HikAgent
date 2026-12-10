@@ -22,7 +22,7 @@ SYSTEM_PROMPT = """Ты — инженер систем видеонаблюде
 Твоя задача — помогать с любыми вопросами по камерам Hikvision, NVR/DVR регистраторам, подключениям (ISAPI, RTSP 554, HTTP 80/443, сервисный порт 8000, PoE-питание, SADP, iVMS-4200, потоки main/sub 101/102, жёсткие диски).
 
 Правила работы:
-1. Если пользователь спрашивает о текущем состоянии камер, регистратора, дисков, сети, расписании или архиве снимков — ОБЯЗАТЕЛЬНО сначала вызови подходящий инструмент (`get_nvr_status`, `list_cameras`, `diagnose_network`, `capture_camera`, `capture_all`, `list_snapshot_dates`, `get_report`, `get_schedule_status`). Никогда не выдумывай статусы и числа.
+1. Если пользователь спрашивает о текущем состоянии камер, регистратора, дисков, сети, расписании, архиве снимков или о том, идёт ли запись видео в архив на HDD — ОБЯЗАТЕЛЬНО сначала вызови подходящий инструмент (`get_nvr_status`, `list_cameras`, `check_archive_recording`, `diagnose_network`, `capture_camera`, `capture_all`, `list_snapshot_dates`, `get_report`, `get_schedule_status`). Никогда не выдумывай статусы и числа.
 2. Если NVR ещё не настроен (`demo_mode: true`), честно скажи, что сейчас активен демо-режим, и подскажи, как подключить реальный регистратор (`hik-agent setup` или кнопка «Настройки» в интерфейсе), но всё равно отвечай по существу вопроса (используй демо-данные как пример только с пометкой DEMO).
 3. Отвечай на русском языке, кратко, структурно и практически (с точными командами, портами, шагами проверки PoE/кабеля/RTSP/учётных данных)."""
 
@@ -117,6 +117,23 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "properties": {
                     "date": {"type": "string", "description": "Дата YYYY-MM-DD (необязательно)."},
                     "slot": {"type": "string", "description": "morning (Утро) или evening (Вечер), необязательно."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_archive_recording",
+            "description": "Проверить по реальным данным NVR (/ISAPI/ContentMgmt/search и /record/tracks), записывается ли видео каждой камеры в архив на жёсткий диск, и выявить камеры, которые показывают онлайн, но НЕ пишут в архив.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_hours": {
+                        "type": "integer",
+                        "description": "Глубина проверки архива в часах (по умолчанию 24).",
+                    }
                 },
                 "required": [],
             },
@@ -355,6 +372,51 @@ class HikvisionAgent:
                 return rep or {"ok": False, "error": f"Отчёт за {d}/{s} не найден"}
             return self._latest_report()
 
+        if name == "check_archive_recording":
+            win_h = int(args.get("window_hours") or 24)
+            if not is_nvr_configured(self.cfg):
+                return {
+                    "ok": False,
+                    "demo_mode": True,
+                    "error": "NVR не настроен. Настройте регистратор для проверки реального архива HDD.",
+                }
+            all_ch: list[dict[str, Any]] = []
+            per_nvr: list[dict[str, Any]] = []
+            for nvr in get_nvrs(self.cfg):
+                hv = HikvisionClient(cfg_for_nvr(self.cfg, nvr))
+                r = hv.check_archive_recording(window_hours=win_h, active_threshold_min=15, timeout=5)
+                per_nvr.append(
+                    {
+                        "nvr_name": nvr["name"],
+                        "host": nvr.get("host", ""),
+                        "ok": r.get("ok", False),
+                        "nvr_time": r.get("nvr_time", ""),
+                        "summary": r.get("summary", {}),
+                        "error": r.get("error"),
+                    }
+                )
+                for c in r.get("channels") or []:
+                    all_ch.append(
+                        {
+                            "nvr": f"{nvr['name']} ({nvr.get('host', '')})",
+                            "channel": c["channel"],
+                            "name": c.get("name"),
+                            "online": c.get("online"),
+                            "status": c.get("status"),
+                            "online_not_recording": c.get("online_not_recording"),
+                            "last_end": c.get("last_end"),
+                            "minutes_ago": c.get("minutes_ago"),
+                            "note": c.get("note"),
+                        }
+                    )
+            return {
+                "ok": True,
+                "demo_mode": False,
+                "nvrs": per_nvr,
+                "online_not_recording": [c for c in all_ch if c.get("online_not_recording")],
+                "channels": all_ch,
+            }
+
         if name == "get_schedule_status":
             return {"schedule_config": self.cfg.get("schedule", {}), "windows_tasks": get_tasks_status()}
 
@@ -388,11 +450,26 @@ class HikvisionAgent:
                         f"- ISAPI: **{'OK' if dev.get('ok') else 'ERR'}** ({dev.get('device_name') or dev.get('model') or dev.get('error') or '-'})"
                     )
 
-        if any(k in low for k in ("диск", "hdd", "архив", "дат", "память", "запис")):
+        if any(k in low for k in ("диск", "hdd", "архив", "дат", "память", "запис", "пишет", "не пиш")):
             st = self._run_tool("get_nvr_status", {})
             dts = self._run_tool("list_snapshot_dates", {})
             tool_trace.append({"name": "get_nvr_status", "args": {}, "summary": "get_nvr_status()"})
             tool_trace.append({"name": "list_snapshot_dates", "args": {}, "summary": "list_snapshot_dates()"})
+            if any(k in low for k in ("архив", "запис", "пишет", "не пиш")) and is_nvr_configured(self.cfg):
+                rec = self._run_tool("check_archive_recording", {"window_hours": 24})
+                tool_trace.append({"name": "check_archive_recording", "args": {"window_hours": 24}, "summary": "check_archive_recording(24h)"})
+                ch_rec = rec.get("channels") or []
+                on_no = rec.get("online_not_recording") or []
+                rec_ok = sum(1 for c in ch_rec if c.get("status") == "recording")
+                rec_idle = sum(1 for c in ch_rec if c.get("status") == "idle")
+                rec_no = sum(1 for c in ch_rec if c.get("status") == "not_recording")
+                lines.append(f"**Проверка записи в архив NVR (HDD):** пишут `{rec_ok}`, пауза/события `{rec_idle}`, не пишут `{rec_no}` (всего `{len(ch_rec)}`)")
+                if on_no:
+                    lines.append("**ВНИМАНИЕ — камеры онлайн, но НЕ записывают в архив:**")
+                    for c in on_no[:12]:
+                        lines.append(f"- `{c['nvr']}` **CH {int(c['channel']):02d} · {c.get('name')}** — {c.get('note')}")
+                else:
+                    lines.append("- Все онлайн-камеры имеют записи в архиве.")
             disks = st.get("hdd") or []
             lines.append("**Диски NVR (HDD):**")
             if not disks:
@@ -452,23 +529,67 @@ class HikvisionAgent:
             endpoint = f"{base}/v1/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         is_local = any(h in base for h in ("127.0.0.1", "localhost", "192.168.", "10."))
+        is_gemini = "generativelanguage.googleapis.com" in endpoint.lower()
+        primary_model = self.model or "default"
+        model_chain = [primary_model]
+        if is_gemini:
+            for fb in ("gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-flash-lite-latest"):
+                if fb not in model_chain:
+                    model_chain.append(fb)
+        active_model = primary_model
         tool_trace: list[dict[str, Any]] = []
 
         for _ in range(5):
-            payload = {
-                "model": self.model or "default",
-                "messages": messages,
-                "tools": TOOLS_SCHEMA,
-                "temperature": self.temperature,
-                "stream": False,
-            }
-            try:
-                status, data = _http_json("POST", endpoint, payload=payload, timeout=90.0, extra_headers=headers, direct=is_local)
-                if status != 200 or not isinstance(data, dict):
-                    detail = str(data)[:160] if data else ""
-                    return self._offline_tool_fallback(messages[-1]["content"], f"API HTTP {status} {detail}".strip(), t0)
-            except Exception as exc:
-                return self._offline_tool_fallback(messages[-1]["content"], f"API недоступен ({exc})", t0)
+            status = 0
+            data: Any = None
+            last_exc: Exception | None = None
+            try_order = [active_model] + [m for m in model_chain if m != active_model]
+            for idx_m, cand_model in enumerate(try_order):
+                attempts = 2 if idx_m == 0 else 1
+                for att in range(attempts):
+                    payload = {
+                        "model": cand_model,
+                        "messages": messages,
+                        "tools": TOOLS_SCHEMA,
+                        "temperature": self.temperature,
+                        "stream": False,
+                    }
+                    try:
+                        status, data = _http_json(
+                            "POST",
+                            endpoint,
+                            payload=payload,
+                            timeout=90.0,
+                            extra_headers=headers,
+                            direct=is_local,
+                        )
+                        last_exc = None
+                    except Exception as exc:
+                        last_exc = exc
+                        status, data = 0, None
+                    if status == 200 and isinstance(data, dict):
+                        active_model = cand_model
+                        break
+                    # Retry / failover on transient overload or rate-limit
+                    if status in (429, 500, 502, 503, 504):
+                        if att + 1 < attempts:
+                            time.sleep(0.8)
+                            continue
+                        break
+                    # Non-transient error (e.g. 401/403) — try fallback only on 404 model retired
+                    if status == 404:
+                        break
+                    break
+                if status == 200 and isinstance(data, dict):
+                    break
+                if status not in (0, 404, 429, 500, 502, 503, 504):
+                    break
+
+            if last_exc is not None:
+                return self._offline_tool_fallback(messages[-1]["content"], f"API недоступен ({last_exc})", t0)
+            if status != 200 or not isinstance(data, dict):
+                detail = str(data)[:160] if data else ""
+                return self._offline_tool_fallback(messages[-1]["content"], f"API HTTP {status} {detail}".strip(), t0)
 
             choices = data.get("choices") or []
             if not choices:
@@ -481,7 +602,7 @@ class HikvisionAgent:
                     "ok": True,
                     "reply": reply or "Готово.",
                     "tool_calls": tool_trace,
-                    "model": self.model,
+                    "model": active_model,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000),
                 }
 

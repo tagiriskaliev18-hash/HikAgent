@@ -56,6 +56,9 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 _CLIENT_CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE: dict[tuple[Any, ...], HikvisionClient] = {}
+_REC_CACHE_LOCK = threading.Lock()
+_REC_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REC_CACHE_TTL = 60.0
 
 
 def _get_cached_client(cfg: dict[str, Any], nvr: dict[str, Any]) -> HikvisionClient:
@@ -275,6 +278,142 @@ def _build_state_payload(cfg_path: Path | None = None, selected_nvr: str = "all"
             "model": llm_cfg.get("model", "huihui_ai/qwen3-abliterated:8b"),
             "online": ollama_info["online"],
             "available_models": ollama_info["models"],
+        },
+    }
+
+
+def _build_recording_payload(
+    cfg_path: Path | None = None,
+    selected_nvr: str = "all",
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Check whether cameras are actually recording video into NVR HDD archive (cached 60s per NVR)."""
+    cfg = load_config(cfg_path)
+    configured = is_nvr_configured(cfg)
+    now_mono = time.monotonic()
+
+    if not configured:
+        snap_dir = resolve_snapshots_dir(cfg)
+        rep = ensure_demo_archive(snap_dir, nvr_id=selected_nvr if selected_nvr != "all" else None)
+        channels: list[dict[str, Any]] = []
+        by_key: dict[str, dict[str, Any]] = {}
+        now_t = time.strftime("%H:%M")
+        for idx, c in enumerate(rep.get("cameras", [])):
+            nid = c.get("nvr_id") or "demo-office"
+            ch = int(c["channel"])
+            online = c.get("online", True) and c.get("status") != "offline"
+            # In demo mode show 1 online camera intentionally NOT recording so UI alert can be previewed
+            if not online:
+                st = "not_recording"
+                note = "Канал оффлайн — запись не ведётся"
+            elif idx == 2:
+                st = "not_recording"
+                note = "Нет записей в архиве за 24ч (проверьте расписание/HDD)"
+            else:
+                st = "recording"
+                note = f"Запись в архив идёт (до {now_t})"
+            item = {
+                "nvr_id": nid,
+                "nvr_name": c.get("nvr_name") or nid,
+                "host": "demo",
+                "channel": ch,
+                "name": c.get("name") or f"Камера {ch:02d}",
+                "ip": c.get("ip", ""),
+                "online": bool(online),
+                "status": st,
+                "online_not_recording": bool(online and st == "not_recording"),
+                "segments": 4 if st == "recording" else 0,
+                "last_end": f"{time.strftime('%Y-%m-%d')} {now_t}:00" if st == "recording" else "",
+                "minutes_ago": 0 if st == "recording" else None,
+                "note": note,
+            }
+            channels.append(item)
+            by_key[f"{nid}:{ch}"] = item
+        return {
+            "ok": True,
+            "demo_mode": True,
+            "checked_at": time.strftime("%H:%M:%S"),
+            "channels": channels,
+            "by_key": by_key,
+            "summary": {
+                "total": len(channels),
+                "recording": sum(1 for x in channels if x["status"] == "recording"),
+                "idle": sum(1 for x in channels if x["status"] == "idle"),
+                "not_recording": sum(1 for x in channels if x["status"] == "not_recording"),
+                "unknown": 0,
+                "online_not_recording": sum(1 for x in channels if x["online_not_recording"]),
+            },
+        }
+
+    nvrs = get_nvrs(cfg)
+    if selected_nvr and selected_nvr != "all":
+        target = get_nvr_by_id(cfg, selected_nvr)
+        targets = [target] if target else []
+    else:
+        targets = [n for n in nvrs if str(n.get("host") or "").strip()]
+
+    all_channels: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    any_ok = False
+    checked_at = time.strftime("%H:%M:%S")
+    errors: list[str] = []
+
+    def _fetch_one_nvr(nvr: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        nid = nvr["id"]
+        cache_key = f"{nid}:{nvr.get('host')}:{nvr.get('port', 80)}"
+        nvr_res: dict[str, Any] | None = None
+        if not force_refresh:
+            with _REC_CACHE_LOCK:
+                hit = _REC_CACHE.get(cache_key)
+                if hit and (now_mono - hit[0]) < _REC_CACHE_TTL:
+                    nvr_res = hit[1]
+        if nvr_res is None:
+            hv = _get_cached_client(cfg, nvr)
+            nvr_res = hv.check_archive_recording(window_hours=24, active_threshold_min=15, timeout=5)
+            with _REC_CACHE_LOCK:
+                _REC_CACHE[cache_key] = (now_mono, nvr_res)
+        return nvr, nvr_res
+
+    if len(targets) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            fetched = list(pool.map(_fetch_one_nvr, targets))
+    else:
+        fetched = [_fetch_one_nvr(t) for t in targets]
+
+    for nvr, nvr_res in fetched:
+        nid = nvr["id"]
+        if nvr_res.get("ok"):
+            any_ok = True
+        elif nvr_res.get("error"):
+            errors.append(f"{nvr['name']}: {nvr_res['error']}")
+        if nvr_res.get("checked_at"):
+            checked_at = str(nvr_res["checked_at"])
+        for ch_item in nvr_res.get("channels") or []:
+            enriched = {
+                **ch_item,
+                "nvr_id": nid,
+                "nvr_name": nvr["name"],
+                "host": nvr.get("host", ""),
+            }
+            all_channels.append(enriched)
+            by_key[f"{nid}:{int(ch_item['channel'])}"] = enriched
+
+    return {
+        "ok": any_ok or not targets,
+        "demo_mode": False,
+        "checked_at": checked_at,
+        "error": "; ".join(errors) if errors and not any_ok else None,
+        "channels": all_channels,
+        "by_key": by_key,
+        "summary": {
+            "total": len(all_channels),
+            "recording": sum(1 for x in all_channels if x["status"] == "recording"),
+            "idle": sum(1 for x in all_channels if x["status"] == "idle"),
+            "not_recording": sum(1 for x in all_channels if x["status"] == "not_recording"),
+            "unknown": sum(1 for x in all_channels if x["status"] == "unknown"),
+            "online_not_recording": sum(1 for x in all_channels if x.get("online_not_recording")),
         },
     }
 
@@ -562,6 +701,12 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 self._send_json(200, _build_state_payload(cfg_path, selected_nvr=sel_nvr))
                 return
 
+            if path == "/api/recording":
+                sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
+                force = (qs.get("refresh", ["0"])[0]).strip() in ("1", "true", "yes")
+                self._send_json(200, _build_recording_payload(cfg_path, selected_nvr=sel_nvr, force_refresh=force))
+                return
+
             if path == "/api/dates":
                 sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
                 cfg = load_config(cfg_path)
@@ -588,7 +733,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "3.2", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "3.3", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})

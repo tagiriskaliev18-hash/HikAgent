@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import http.client
 import os
@@ -17,7 +18,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
 from typing import Any
@@ -408,18 +411,27 @@ class HikvisionClient:
             except Exception:
                 pass
 
-    def _raw_open(self, url: str, headers: dict[str, str], timeout: int = 8) -> tuple[int, bytes, list[str]]:
-        """Direct LAN HTTP/1.1 Keep-Alive GET (reuses per-thread socket, zero corporate proxy)."""
+    def _raw_open(
+        self,
+        url: str,
+        headers: dict[str, str],
+        timeout: int = 8,
+        method: str = "GET",
+        req_body: bytes | None = None,
+    ) -> tuple[int, bytes, list[str]]:
+        """Direct LAN HTTP/1.1 Keep-Alive request (reuses per-thread socket, zero corporate proxy)."""
         parsed = urllib.parse.urlparse(url)
         req_path = parsed.path or "/"
         if parsed.query:
             req_path = f"{req_path}?{parsed.query}"
         req_headers = {"Connection": "keep-alive", **headers}
+        if req_body is not None:
+            req_headers.setdefault("Content-Length", str(len(req_body)))
 
         for attempt in range(2):
             conn = self._get_thread_conn(timeout=timeout)
             try:
-                conn.request("GET", req_path, headers=req_headers)
+                conn.request(method, req_path, body=req_body, headers=req_headers)
                 resp = conn.getresponse()
                 status = int(resp.status)
                 body = resp.read()
@@ -505,14 +517,25 @@ class HikvisionClient:
         self._session_login_failed = True
         return False
 
-    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
-        """ISAPI GET with WebSession Cookie, RFC 7616 SHA-256/MD5 Digest Auth & Basic Auth fallback."""
+    def _request(
+        self,
+        method: str,
+        path: str,
+        timeout: int = 8,
+        req_body: bytes | None = None,
+        content_type: str | None = None,
+    ) -> tuple[int, bytes]:
+        """ISAPI HTTP request with WebSession Cookie, RFC 7616 SHA-256/MD5 Digest Auth & Basic Auth fallback."""
         url = f"{self.base_url}{path}"
-        base_headers = {"User-Agent": "HikAgent/2.2"}
+        base_headers = {"User-Agent": "HikAgent/3.2"}
+        if content_type:
+            base_headers["Content-Type"] = content_type
 
         # 1. Reuse active Hikvision WebSession cookie if already negotiated
         if getattr(self, "_session_cookie", "") or getattr(self, "_session_tag", ""):
-            st, body, auths = self._raw_open(url, self._session_headers(base_headers), timeout=timeout)
+            st, body, auths = self._raw_open(
+                url, self._session_headers(base_headers), timeout=timeout, method=method, req_body=req_body
+            )
             if st != 401:
                 return st, body
             self._session_cookie = ""
@@ -526,18 +549,34 @@ class HikvisionClient:
             if cached_ch:
                 self._digest_nc = nc
         if cached_ch and self.username:
-            auth_h = _build_digest_auth_header(cached_ch, "GET", path, self.username, self.password, nc=nc)
+            auth_h = _build_digest_auth_header(cached_ch, method, path, self.username, self.password, nc=nc)
             if auth_h:
-                st, body, auths = self._raw_open(url, {**base_headers, "Authorization": auth_h}, timeout=timeout)
+                st, body, auths = self._raw_open(
+                    url, {**base_headers, "Authorization": auth_h}, timeout=timeout, method=method, req_body=req_body
+                )
                 if st != 401:
                     return st, body
                 if auths:
-                    return self._retry_with_challenges(url, path, base_headers, auths, timeout)
+                    return self._retry_with_challenges(
+                        url, path, base_headers, auths, timeout, method=method, req_body=req_body
+                    )
 
-        st, body, auths = self._raw_open(url, base_headers, timeout=timeout)
+        st, body, auths = self._raw_open(url, base_headers, timeout=timeout, method=method, req_body=req_body)
         if st != 401 or not self.username:
             return st, body
-        return self._retry_with_challenges(url, path, base_headers, auths, timeout)
+        return self._retry_with_challenges(url, path, base_headers, auths, timeout, method=method, req_body=req_body)
+
+    def _get(self, path: str, timeout: int = 8) -> tuple[int, bytes]:
+        return self._request("GET", path, timeout=timeout)
+
+    def _post(
+        self,
+        path: str,
+        req_body: bytes,
+        timeout: int = 8,
+        content_type: str = "application/xml; charset=UTF-8",
+    ) -> tuple[int, bytes]:
+        return self._request("POST", path, timeout=timeout, req_body=req_body, content_type=content_type)
 
     def _retry_with_challenges(
         self,
@@ -546,6 +585,8 @@ class HikvisionClient:
         base_headers: dict[str, str],
         auths: list[str],
         timeout: int,
+        method: str = "GET",
+        req_body: bytes | None = None,
     ) -> tuple[int, bytes]:
         # Split combined WWW-Authenticate headers if both Digest and Basic are present
         challenges: list[str] = []
@@ -562,10 +603,12 @@ class HikvisionClient:
         # Prefer SHA-256 / MD5 Digest challenges first (standard for Hikvision V3/V4/V5)
         last_body = b""
         for ch in digest_hdrs:
-            auth_h = _build_digest_auth_header(ch, "GET", path, self.username, self.password, nc=1)
+            auth_h = _build_digest_auth_header(ch, method, path, self.username, self.password, nc=1)
             if not auth_h:
                 continue
-            st, body, _ = self._raw_open(url, {**base_headers, "Authorization": auth_h}, timeout=timeout)
+            st, body, _ = self._raw_open(
+                url, {**base_headers, "Authorization": auth_h}, timeout=timeout, method=method, req_body=req_body
+            )
             last_body = body
             if st != 401:
                 with self._auth_lock:
@@ -576,14 +619,18 @@ class HikvisionClient:
         # Fallback to HTTP Basic Auth (used by older firmware or when NVR Web Auth is set to digest/basic)
         if basic_hdrs or not digest_hdrs:
             token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
-            st, body, _ = self._raw_open(url, {**base_headers, "Authorization": f"Basic {token}"}, timeout=timeout)
+            st, body, _ = self._raw_open(
+                url, {**base_headers, "Authorization": f"Basic {token}"}, timeout=timeout, method=method, req_body=req_body
+            )
             last_body = body
             if st != 401:
                 return st, body
 
         # Final fallback: Hikvision V4/V5 Web Session Login (/ISAPI/Security/sessionLogin -> WebSession cookie)
         if self._try_session_login(timeout=min(timeout, 6)):
-            st, body, _ = self._raw_open(url, self._session_headers(base_headers), timeout=timeout)
+            st, body, _ = self._raw_open(
+                url, self._session_headers(base_headers), timeout=timeout, method=method, req_body=req_body
+            )
             return st, body
 
         return 401, last_body
@@ -844,6 +891,347 @@ class HikvisionClient:
             return {"ok": True, "disks": disks, "error": None}
         except Exception as exc:
             return {"ok": False, "disks": [], "error": redact_secrets(str(exc), self.password)}
+
+    @staticmethod
+    def _parse_iso_dt(raw: str) -> dt.datetime | None:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        try:
+            if s.endswith("Z"):
+                return dt.datetime.fromisoformat(s[:-1] + "+00:00")
+            return dt.datetime.fromisoformat(s)
+        except Exception:
+            m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})", s)
+            if m:
+                try:
+                    return dt.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}")
+                except Exception:
+                    return None
+            return None
+
+    def get_nvr_time(self, timeout: int = 4) -> tuple[dt.datetime, dt.datetime]:
+        """Return (nvr_utc_aware, nvr_local_naive) from /ISAPI/System/time, falling back to PC clock."""
+        fallback_utc = dt.datetime.now(dt.timezone.utc)
+        fallback_local = dt.datetime.now()
+        if not self.host:
+            return fallback_utc, fallback_local
+        try:
+            st, body = self._get("/ISAPI/System/time", timeout=timeout)
+            if st == 200 and body:
+                root = ET.fromstring(body.decode("utf-8", errors="replace"))
+                local_raw = _find_text(root, "localTime")
+                parsed = self._parse_iso_dt(local_raw)
+                if parsed is not None:
+                    if parsed.tzinfo is not None:
+                        return parsed.astimezone(dt.timezone.utc), parsed.replace(tzinfo=None)
+                    return fallback_utc, parsed
+        except Exception:
+            pass
+        return fallback_utc, fallback_local
+
+    def parse_record_tracks_xml(self, xml_text: str) -> dict[int, dict[str, Any]]:
+        """Parse /ISAPI/ContentMgmt/record/tracks into per-channel recording config (enabled/mode)."""
+        root = ET.fromstring(xml_text)
+        out: dict[int, dict[str, Any]] = {}
+        for trk in _iter_tag(root, "Track"):
+            tid_s = _find_text(trk, "id")
+            if not tid_s.isdigit():
+                continue
+            tid = int(tid_s)
+            ch = tid // 100 if tid >= 100 else tid
+            if ch <= 0:
+                continue
+            # Prefer primary recording track (ch*100 + 1)
+            if ch in out and tid % 100 != 1:
+                continue
+            en_raw = _find_text(trk, "enable", default="").lower()
+            enabled: bool | None = None
+            if en_raw in ("true", "1"):
+                enabled = True
+            elif en_raw in ("false", "0"):
+                enabled = False
+            modes: set[str] = set()
+            for tag_name in ("actionRecordingMode", "recordingMode", "recordType"):
+                for el in _iter_tag(trk, tag_name):
+                    txt = (el.text or "").strip().upper()
+                    if txt:
+                        modes.add(txt)
+            out[ch] = {
+                "track_id": tid,
+                "enabled": enabled,
+                "modes": sorted(modes),
+            }
+        return out
+
+    def get_record_tracks_config(self, timeout: int = 5) -> dict[int, dict[str, Any]]:
+        if not self.host:
+            return {}
+        try:
+            st, body = self._get("/ISAPI/ContentMgmt/record/tracks", timeout=timeout)
+            if st == 200 and body:
+                return self.parse_record_tracks_xml(body.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        return {}
+
+    def parse_archive_search_xml(self, xml_text: str) -> dict[str, Any]:
+        """Parse /ISAPI/ContentMgmt/search response into list of recorded video segments."""
+        root = ET.fromstring(xml_text)
+        status_str = _find_text(root, "responseStatusStrg", default="OK").upper()
+        num_s = _find_text(root, "numOfMatches", default="0")
+        segments: list[dict[str, str]] = []
+        for item in _iter_tag(root, "searchMatchItem"):
+            st_s = _find_text(item, "startTime")
+            en_s = _find_text(item, "endTime")
+            tid_s = _find_text(item, "trackID")
+            ctype = _find_text(item, "contentType", default="video").lower()
+            if st_s or en_s:
+                segments.append({"track_id": tid_s, "start": st_s, "end": en_s, "type": ctype})
+        return {
+            "status": status_str,
+            "num_matches": int(num_s) if num_s.isdigit() else len(segments),
+            "segments": segments,
+        }
+
+    def _compute_segment_age_minutes(
+        self,
+        raw_end: str,
+        nvr_utc: dt.datetime,
+        nvr_local: dt.datetime,
+    ) -> tuple[int | None, str]:
+        """Handle both Hikvision UTC 'Z' timestamps and local-clock-tagged-'Z' timestamps accurately."""
+        parsed = self._parse_iso_dt(raw_end)
+        if parsed is None:
+            return None, raw_end
+        candidates: list[tuple[float, str]] = []
+        if parsed.tzinfo is not None:
+            as_utc = parsed.astimezone(dt.timezone.utc)
+            diff_utc = (nvr_utc - as_utc).total_seconds()
+            if diff_utc >= -900:  # not > 15 min in the future
+                # Display in NVR local timezone offset
+                offset = nvr_local - nvr_utc.replace(tzinfo=None)
+                disp = (as_utc.replace(tzinfo=None) + offset).strftime("%Y-%m-%d %H:%M:%S")
+                candidates.append((max(0.0, diff_utc), disp))
+        # Also test treating timestamp as NVR local clock (common Hikvision quirk where local time has trailing 'Z')
+        naive = parsed.replace(tzinfo=None)
+        diff_loc = (nvr_local - naive).total_seconds()
+        if diff_loc >= -900:
+            candidates.append((max(0.0, diff_loc), naive.strftime("%Y-%m-%d %H:%M:%S")))
+        if not candidates:
+            return 0, naive.strftime("%Y-%m-%d %H:%M:%S")
+        candidates.sort(key=lambda x: x[0])
+        return int(round(candidates[0][0] / 60.0)), candidates[0][1]
+
+    def _isapi_search_track(
+        self,
+        track_id: int,
+        start_dt: dt.datetime,
+        end_dt: dt.datetime,
+        max_results: int = 40,
+        position: int = 0,
+        timeout: int = 5,
+    ) -> tuple[int, dict[str, Any] | None, str | None]:
+        xml_req = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            "<CMSearchDescription>"
+            f"<searchID>{uuid.uuid4()}</searchID>"
+            f"<trackList><trackID>{track_id}</trackID></trackList>"
+            "<timeSpanList><timeSpan>"
+            f"<startTime>{start_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}</startTime>"
+            f"<endTime>{end_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}</endTime>"
+            "</timeSpan></timeSpanList>"
+            f"<maxResults>{max_results}</maxResults>"
+            f"<searchResultPostion>{position}</searchResultPostion>"
+            "<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>"
+            "</CMSearchDescription>"
+        ).encode("utf-8")
+        try:
+            st, body = self._post("/ISAPI/ContentMgmt/search", xml_req, timeout=timeout)
+            if st != 200:
+                detail = _extract_hik_xml_error(body)
+                return st, None, f"HTTP {st}" + (f" ({detail})" if detail else "")
+            parsed = self.parse_archive_search_xml(body.decode("utf-8", errors="replace"))
+            return st, parsed, None
+        except Exception as exc:
+            return 0, None, redact_secrets(str(exc), self.password)
+
+    def check_channel_recording(
+        self,
+        channel: int,
+        nvr_utc: dt.datetime,
+        nvr_local: dt.datetime,
+        track_cfg: dict[str, Any] | None = None,
+        window_hours: int = 24,
+        active_threshold_min: int = 15,
+        timeout: int = 5,
+    ) -> dict[str, Any]:
+        """Verify whether real video footage is being written to NVR archive HDD for one channel."""
+        track_id = int(channel) * 100 + 1
+        # Wide end bound covers both UTC and local-time-as-Z NVR firmwares
+        end_bound = nvr_utc + dt.timedelta(hours=14)
+        # 1. Fast check over last 90 minutes (avoids chronological pagination hiding newest clips!)
+        recent_start = nvr_utc - dt.timedelta(minutes=90)
+        st, parsed, err = self._isapi_search_track(track_id, recent_start, end_bound, max_results=40, timeout=timeout)
+        if err is not None:
+            return {
+                "channel": int(channel),
+                "track_id": track_id,
+                "status": "unknown",
+                "enabled": (track_cfg or {}).get("enabled"),
+                "modes": (track_cfg or {}).get("modes", []),
+                "segments": 0,
+                "last_start": "",
+                "last_end": "",
+                "minutes_ago": None,
+                "error": err,
+                "note": f"Не удалось проверить архив: {err}",
+            }
+
+        segs = list((parsed or {}).get("segments") or [])
+        # 2. If nothing in last 90m, check full 24h window to distinguish 'idle/stopped earlier' vs 'no archive at all'
+        if not segs and window_hours > 2:
+            st2, parsed2, err2 = self._isapi_search_track(
+                track_id, nvr_utc - dt.timedelta(hours=window_hours), end_bound, max_results=40, timeout=timeout
+            )
+            if err2 is None and parsed2:
+                segs = list(parsed2.get("segments") or [])
+
+        enabled = (track_cfg or {}).get("enabled")
+        modes = (track_cfg or {}).get("modes") or []
+
+        if not segs:
+            reason = "Запись отключена в настройках NVR" if enabled is False else f"Нет записей в архиве за {window_hours}ч"
+            return {
+                "channel": int(channel),
+                "track_id": track_id,
+                "status": "not_recording",
+                "enabled": enabled,
+                "modes": modes,
+                "segments": 0,
+                "last_start": "",
+                "last_end": "",
+                "minutes_ago": None,
+                "error": None,
+                "note": reason,
+            }
+
+        # Find newest segment by minimal non-negative age
+        best_age: int | None = None
+        best_end_disp = ""
+        best_start_disp = ""
+        for seg in segs:
+            age_m, end_disp = self._compute_segment_age_minutes(seg.get("end") or seg.get("start") or "", nvr_utc, nvr_local)
+            if age_m is None:
+                continue
+            if best_age is None or age_m < best_age:
+                best_age = age_m
+                best_end_disp = end_disp
+                _, best_start_disp = self._compute_segment_age_minutes(seg.get("start") or "", nvr_utc, nvr_local)
+
+        if best_age is not None and best_age <= active_threshold_min:
+            short_t = best_end_disp[11:16] if len(best_end_disp) >= 16 else best_end_disp
+            return {
+                "channel": int(channel),
+                "track_id": track_id,
+                "status": "recording",
+                "enabled": enabled,
+                "modes": modes,
+                "segments": len(segs),
+                "last_start": best_start_disp,
+                "last_end": best_end_disp,
+                "minutes_ago": best_age,
+                "error": None,
+                "note": f"Запись в архив идёт (до {short_t})",
+            }
+
+        # Archive exists within 24h, but newest segment is older than threshold
+        age_txt = f"{best_age} мин назад" if best_age is not None and best_age < 120 else (
+            f"{round(best_age / 60, 1)} ч назад" if best_age is not None else "давно"
+        )
+        mode_hint = " (режим по движению/событию или остановка)" if enabled is not False else " (запись отключена в NVR)"
+        return {
+            "channel": int(channel),
+            "track_id": track_id,
+            "status": "not_recording" if enabled is False else "idle",
+            "enabled": enabled,
+            "modes": modes,
+            "segments": len(segs),
+            "last_start": best_start_disp,
+            "last_end": best_end_disp,
+            "minutes_ago": best_age,
+            "error": None,
+            "note": f"Последний фрагмент {age_txt}{mode_hint}",
+        }
+
+    def check_archive_recording(
+        self,
+        channels: list[dict[str, Any]] | None = None,
+        window_hours: int = 24,
+        active_threshold_min: int = 15,
+        timeout: int = 5,
+    ) -> dict[str, Any]:
+        """Check archive HDD recording status across all channels of this NVR."""
+        if not self.host:
+            return {"ok": False, "error": "NVR host не задан", "channels": [], "summary": {}}
+
+        ch_list = list(channels) if channels is not None else list(self.list_channels(timeout=timeout).get("channels") or [])
+        if not ch_list:
+            return {"ok": False, "error": "Каналы не найдены", "channels": [], "summary": {}}
+
+        nvr_utc, nvr_local = self.get_nvr_time(timeout=min(timeout, 4))
+        hdd_res = self.get_hdd_status(timeout=min(timeout, 5))
+        tracks_cfg = self.get_record_tracks_config(timeout=min(timeout, 5))
+
+        def _probe_one(ch_meta: dict[str, Any]) -> dict[str, Any]:
+            ch_num = int(ch_meta["channel"])
+            res = self.check_channel_recording(
+                ch_num,
+                nvr_utc=nvr_utc,
+                nvr_local=nvr_local,
+                track_cfg=tracks_cfg.get(ch_num),
+                window_hours=window_hours,
+                active_threshold_min=active_threshold_min,
+                timeout=timeout,
+            )
+            res["name"] = ch_meta.get("name") or f"Камера {ch_num:02d}"
+            res["ip"] = ch_meta.get("ip", "")
+            res["online"] = bool(ch_meta.get("online", True))
+            res["online_not_recording"] = bool(res["online"] and res["status"] == "not_recording")
+            return res
+
+        results: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=min(4, len(ch_list))) as pool:
+            results = list(pool.map(_probe_one, ch_list))
+        results.sort(key=lambda r: int(r["channel"]))
+
+        rec_cnt = sum(1 for r in results if r["status"] == "recording")
+        idle_cnt = sum(1 for r in results if r["status"] == "idle")
+        no_rec_cnt = sum(1 for r in results if r["status"] == "not_recording")
+        unk_cnt = sum(1 for r in results if r["status"] == "unknown")
+        on_no_rec = sum(1 for r in results if r["online_not_recording"])
+        disks = hdd_res.get("disks") or []
+        bad_disks = [d for d in disks if not d.get("healthy", True)]
+
+        return {
+            "ok": unk_cnt < len(results),
+            "host": self.host,
+            "nvr_time": nvr_local.strftime("%Y-%m-%d %H:%M:%S"),
+            "checked_at": dt.datetime.now().strftime("%H:%M:%S"),
+            "window_hours": window_hours,
+            "hdd": disks,
+            "hdd_healthy": len(bad_disks) == 0,
+            "channels": results,
+            "summary": {
+                "total": len(results),
+                "recording": rec_cnt,
+                "idle": idle_cnt,
+                "not_recording": no_rec_cnt,
+                "unknown": unk_cnt,
+                "online_not_recording": on_no_rec,
+            },
+            "error": None if unk_cnt < len(results) else (results[0].get("error") if results else "ISAPI error"),
+        }
 
     def capture_snapshot(
         self,

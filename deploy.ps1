@@ -80,7 +80,7 @@ if ($CommitSha -eq "main") {
     if ($apiResp -and $apiResp.sha) { $resolvedSha = [string]$apiResp.sha }
   } catch {}
 }
-Write-Host "`n[2/4] Installing HikAgent v3.2 ($resolvedSha)..." -ForegroundColor Cyan
+Write-Host "`n[2/4] Installing HikAgent v3.3 ($resolvedSha)..." -ForegroundColor Cyan
 $refPath = if ($resolvedSha -eq "main") { "refs/heads/main" } else { $resolvedSha }
 $installUrl = "https://raw.githubusercontent.com/tagiriskaliev18-hash/HikAgent/$resolvedSha/install.ps1"
 $zipUrl = "https://github.com/tagiriskaliev18-hash/HikAgent/archive/$refPath.zip"
@@ -238,7 +238,7 @@ for _ in range(20):
     except Exception:
         pass
 
-url = "http://127.0.0.1:8787/?v=3.2"
+url = "http://127.0.0.1:8787/?v=3.3"
 print(f"Dashboard LIVE -> {url}")
 if do_browser:
     webbrowser.open(url)

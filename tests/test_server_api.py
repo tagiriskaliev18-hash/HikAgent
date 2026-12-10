@@ -82,6 +82,14 @@ def test_server_endpoints_multi_nvr_and_security(tmp_path: Path) -> None:
         assert chat_data["model"] == "direct-tools"
         assert len(chat_data["tool_calls"]) >= 1
 
+        # Archive recording check endpoint (demo mode, before real NVRs are added)
+        r_rec = requests.get(f"{base}/api/recording?nvr=all", timeout=5)
+        assert r_rec.status_code == 200
+        rec_data = r_rec.json()
+        assert rec_data["ok"] is True
+        assert rec_data["summary"]["total"] == 10
+        assert rec_data["summary"]["online_not_recording"] == 1
+
         # Multi-NVR CRUD: add 2 NVRs with different passwords + channel override + delete
         r_add1 = requests.post(
             f"{base}/api/nvrs",
@@ -131,3 +139,34 @@ def test_server_endpoints_multi_nvr_and_security(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_gemini_503_automatic_model_failover(monkeypatch) -> None:
+    """When primary Gemini model returns HTTP 503 high-demand, agent must automatically fail over to fallback Gemini model."""
+    from hikagent import agent as agent_mod
+
+    seen_models: list[str] = []
+
+    def fake_http_json(method, url, payload=None, timeout=90.0, extra_headers=None, direct=False):
+        m = (payload or {}).get("model", "")
+        seen_models.append(m)
+        if m == "gemini-3.5-flash-lite":
+            return 503, {"error": {"code": 503, "message": "high demand"}}
+        return 200, {"choices": [{"message": {"content": "Все камеры в норме."}}]}
+
+    monkeypatch.setattr(agent_mod, "_http_json", fake_http_json)
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda _: None)
+
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg["llm"] = {
+        "provider": "openai",
+        "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "api_key": "fake-key",
+        "model": "gemini-3.5-flash-lite",
+        "temperature": 0.25,
+    }
+    res = agent_mod.HikvisionAgent(cfg).chat("Как дела с камерами?")
+    assert res["ok"] is True
+    assert res["reply"] == "Все камеры в норме."
+    assert res["model"] == "gemini-3.1-flash-lite"
+    assert seen_models == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]

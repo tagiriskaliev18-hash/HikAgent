@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Hikvision Monitor — Live-камеры и Снимки</title>
-  <link rel="icon" href="/icon.ico?v=3.2" />
-  <link rel="stylesheet" href="/styles.css?v=3.2" />
+  <link rel="icon" href="/icon.ico?v=3.3" />
+  <link rel="stylesheet" href="/styles.css?v=3.3" />
 </head>
 <body>
   <header class="topbar">
@@ -27,6 +27,7 @@
       <div class="metric-chip"><span class="dot dot-warn"></span><span id="cntWarn" class="mono">0</span><span class="metric-lbl">Вним.</span></div>
       <div class="metric-chip"><span class="dot dot-off"></span><span id="cntOff" class="mono">0</span><span class="metric-lbl">Нет сигн.</span></div>
       <div id="hddChip" class="metric-chip hide-sm"><span class="dot dot-ok"></span><span class="mono">Диск: OK</span></div>
+      <button id="recChip" class="metric-chip metric-chip-btn" type="button" title="Проверка записи камер в архив NVR (HDD). Нажмите для обновления."><span class="dot dot-warn"></span><span class="mono">Архив: ...</span></button>
     </div>
 
     <div class="topbar-actions">
@@ -61,6 +62,7 @@
             </div>
           </div>
           <div class="toolbar-right">
+            <button id="btnCheckRec" class="btn btn-xs btn-ghost" type="button" title="Проверить, реально ли идёт запись всех камер в архив HDD">Проверить архив</button>
             <button id="btnLivePause" class="btn btn-xs btn-live is-active" type="button"><span class="dot dot-live"></span>Пауза</button>
             <div class="seg-group" role="group" aria-label="Качество Live">
               <button class="seg-btn active" data-liveq="sub" type="button">Быстро</button>
@@ -77,6 +79,7 @@
             </div>
           </div>
         </div>
+        <div id="recAlertBanner" class="rec-alert-banner hidden" role="alert"></div>
         <div id="liveGrid" class="camera-grid cols-3"></div>
       </div>
 
@@ -129,6 +132,7 @@
 
       <div class="quick-chips">
         <button class="chip" data-prompt="Какие камеры сейчас проблемные и что именно проверить?" type="button">Проверить проблемы</button>
+        <button class="chip" data-prompt="Проверь, по всем ли камерам реально идёт запись в архив на HDD и есть ли камеры онлайн без записи" type="button">Запись в архив</button>
         <button class="chip" data-prompt="Какое состояние дисков HDD на регистраторах и архива?" type="button">Диски NVR</button>
         <button class="chip" data-prompt="Проведи диагностику сети регистратора и портов 80/554/8000" type="button">Сеть и порты</button>
       </div>
@@ -344,6 +348,6 @@
   </div>
 
   <div id="toastBar" class="toast-bar hidden"></div>
-  <script src="/app.js?v=3.2"></script>
+  <script src="/app.js?v=3.3"></script>
 </body>
 </html>

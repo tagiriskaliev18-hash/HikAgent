@@ -24,6 +24,9 @@ const state = {
   cols: 3,
   activeCam: null,
   modalSlot: "live",
+  recording: null,
+  recordingByKey: {},
+  recordingLoading: false,
   chatHistory: [],
   aiOpen: window.innerWidth >= 1260,
 };
@@ -122,6 +125,134 @@ function renderTopbar() {
   const tasks = d?.schedule?.tasks || {};
   const installed = Object.values(tasks).some((t) => t.installed);
   $("schedPill").textContent = `${sched.morning || "08:30"} / ${sched.evening || "20:30"}${installed ? " · ON" : ""}`;
+}
+
+function recInfoForKey(key) {
+  return state.recordingByKey?.[key] || null;
+}
+
+function recBadgeSpec(info) {
+  if (!info) return null;
+  if (info.status === "recording") {
+    return { cls: "rec-ok", dot: "dot-ok", text: "REC", title: info.note || "Запись в архив идёт" };
+  }
+  if (info.status === "idle") {
+    const mins = info.minutes_ago;
+    const age = mins == null ? "" : mins < 120 ? ` ${mins}м` : ` ${Math.round(mins / 60)}ч`;
+    return { cls: "rec-idle", dot: "dot-warn", text: `АРХ${age}`, title: info.note || "Последняя запись давно" };
+  }
+  if (info.status === "not_recording") {
+    return { cls: "rec-no", dot: "dot-off", text: "НЕТ ЗАПИСИ", title: info.note || "Запись в архив отсутствует!" };
+  }
+  return null;
+}
+
+function renderRecordingUI() {
+  const rec = state.recording;
+  const chip = $("recChip");
+  const banner = $("recAlertBanner");
+
+  if (chip) {
+    if (state.recordingLoading && !rec) {
+      chip.classList.remove("is-danger");
+      chip.innerHTML = `<span class="dot dot-warn"></span><span class="mono">Архив: ...</span>`;
+    } else if (!rec || !rec.summary) {
+      chip.classList.remove("is-danger");
+      chip.innerHTML = `<span class="dot dot-warn"></span><span class="mono">Архив: —</span>`;
+    } else {
+      const s = rec.summary;
+      const badOn = s.online_not_recording || 0;
+      const recOk = s.recording || 0;
+      const tot = s.total || 0;
+      chip.classList.toggle("is-danger", badOn > 0);
+      if (badOn > 0) {
+        chip.innerHTML = `<span class="dot dot-off"></span><span class="mono">Нет записи: ${badOn}</span>`;
+        chip.title = `ВНИМАНИЕ: ${badOn} онлайн-камер не пишут в архив! Записывают: ${recOk}/${tot}. Проверено в ${rec.checked_at || "—"}`;
+      } else if (s.idle > 0) {
+        chip.innerHTML = `<span class="dot dot-warn"></span><span class="mono">Запись: ${recOk}/${tot}</span>`;
+        chip.title = `Запись идёт: ${recOk}, пауза/события: ${s.idle}, нет записи: ${s.not_recording}. Проверено в ${rec.checked_at || "—"}`;
+      } else {
+        chip.innerHTML = `<span class="dot dot-ok"></span><span class="mono">Запись: ${recOk}/${tot}</span>`;
+        chip.title = `Все активные камеры записываются в архив (${recOk}/${tot}). Проверено в ${rec.checked_at || "—"}`;
+      }
+    }
+  }
+
+  if (banner) {
+    const badList = (rec?.channels || []).filter((c) => c.online_not_recording);
+    if (!badList.length) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+    } else {
+      const itemsTxt = badList
+        .slice(0, 6)
+        .map((c) => `CH ${String(c.channel).padStart(2, "0")} ${c.name} (${c.host || c.nvr_name})`)
+        .join(", ");
+      const more = badList.length > 6 ? ` и ещё ${badList.length - 6}` : "";
+      banner.innerHTML = `<span><strong>ВНИМАНИЕ — нет записи в архив (${badList.length}):</strong> камеры показывают онлайн, но не пишут на HDD: <span class="mono"></span></span>`;
+      banner.querySelector(".mono").textContent = itemsTxt + more;
+      banner.classList.remove("hidden");
+    }
+  }
+
+  // Update per-card badges in place without touching live <canvas> decoders
+  document.querySelectorAll("[data-rec-key]").forEach((el) => {
+    const key = el.dataset.recKey;
+    const info = recInfoForKey(key);
+    const spec = recBadgeSpec(info);
+    const card = el.closest(".cam-card");
+    if (!spec) {
+      el.classList.add("hidden");
+      if (card) card.classList.remove("is-no-rec");
+      return;
+    }
+    el.className = `cam-rec-badge ${spec.cls}`;
+    el.title = spec.title;
+    el.innerHTML = `<span class="dot ${spec.dot}"></span>${spec.text}`;
+    if (card) card.classList.toggle("is-no-rec", Boolean(info.online_not_recording));
+  });
+
+  // Update problem counter so online-without-recording cameras are surfaced in "Проблемы"
+  const run = state.run || {};
+  const cams = run.cameras || [];
+  if (cams.length) {
+    const liveProb = cams.filter((c) => {
+      const k = `${c.nvr_id || state.activeNvr || "nvr-1"}:${c.channel}`;
+      return c.status !== "ok" || Boolean(recInfoForKey(k)?.online_not_recording);
+    }).length;
+    if ($("liveProbCnt")) $("liveProbCnt").textContent = liveProb;
+  }
+}
+
+async function loadRecordingStatus(forceRefresh = false) {
+  if (state.recordingLoading && !forceRefresh) return;
+  state.recordingLoading = true;
+  const btn = $("btnCheckRec");
+  if (btn && forceRefresh) btn.disabled = true;
+  renderRecordingUI();
+  try {
+    const url = `/api/recording?nvr=${encodeURIComponent(state.activeNvr)}&refresh=${forceRefresh ? 1 : 0}`;
+    const res = await api(url);
+    if (res.ok || res.channels) {
+      state.recording = res;
+      state.recordingByKey = res.by_key || {};
+      if (forceRefresh) {
+        const s = res.summary || {};
+        const bad = s.online_not_recording || 0;
+        showToast(
+          bad > 0
+            ? `Архив проверен: ВНИМАНИЕ — ${bad} онлайн-камер НЕ пишут в архив!`
+            : `Архив проверен: запись идёт по ${s.recording || 0}/${s.total || 0} камерам`
+        );
+      }
+    } else if (forceRefresh) {
+      showToast(res.error || "Не удалось проверить запись в архив");
+    }
+  } finally {
+    state.recordingLoading = false;
+    if (btn) btn.disabled = false;
+    renderRecordingUI();
+  }
 }
 
 function renderNvrTabs() {
@@ -244,6 +375,22 @@ function buildCameraCard(cam, isLiveSection) {
     frame.appendChild(tag);
   }
 
+  if (isLiveSection) {
+    const recEl = document.createElement("span");
+    recEl.dataset.recKey = key;
+    const rInfo = recInfoForKey(key);
+    const rSpec = recBadgeSpec(rInfo);
+    if (rSpec) {
+      recEl.className = `cam-rec-badge ${rSpec.cls}`;
+      recEl.title = rSpec.title;
+      recEl.innerHTML = `<span class="dot ${rSpec.dot}"></span>${rSpec.text}`;
+      if (rInfo?.online_not_recording) card.classList.add("is-no-rec");
+    } else {
+      recEl.className = "cam-rec-badge hidden";
+    }
+    frame.appendChild(recEl);
+  }
+
   const scrim = document.createElement("div");
   scrim.className = "cam-scrim";
   const issueTxt = (cam.issues && cam.issues[0]) || cam.ip || "—";
@@ -280,9 +427,11 @@ function buildCameraCard(cam, isLiveSection) {
 function renderLiveGrid() {
   const grid = $("liveGrid");
   grid.className = `camera-grid cols-${state.cols}`;
-  const cams = (state.run?.cameras || []).filter((c) =>
-    state.liveFilter === "problems" ? c.status !== "ok" : true
-  );
+  const cams = (state.run?.cameras || []).filter((c) => {
+    if (state.liveFilter !== "problems") return true;
+    const k = `${c.nvr_id || state.activeNvr || "nvr-1"}:${c.channel}`;
+    return c.status !== "ok" || Boolean(recInfoForKey(k)?.online_not_recording);
+  });
   if (!cams.length) {
     grid.innerHTML = `<div class="muted mono" style="padding:28px 8px;">${
       state.liveFilter === "problems" ? "Проблемных камер нет — все в сети." : "Камеры не найдены. Нажмите «+ Добавить NVR»."
@@ -776,12 +925,17 @@ function updateModalContent(cam, slotLabel) {
     img.style.display = "none";
   }
   const m = cam.metrics || {};
+  const rKey = `${cam.nvr_id || state.activeNvr || "nvr-1"}:${cam.channel}`;
+  const rInfo = recInfoForKey(rKey);
+  const recTxt = rInfo ? ` | Архив HDD: ${rInfo.note || rInfo.status}` : "";
   $("modalMeta").textContent =
     `Папка: ${slotLabel} | Статус: ${statusLabel(cam.status)} | IP: ${cam.ip || "—"} | Метод: ${cam.method || "—"} | ` +
-    `${m.width || 0}×${m.height || 0} | Яркость: ${m.mean_luma ?? "—"}`;
+    `${m.width || 0}×${m.height || 0} | Яркость: ${m.mean_luma ?? "—"}${recTxt}`;
   const issEl = $("modalIssues");
-  const hasIssues = Boolean(cam.issues?.length);
-  issEl.textContent = hasIssues ? `Проблема: ${cam.issues.join(" · ")}` : "Проблем не обнаружено.";
+  const allIssues = [...(cam.issues || [])];
+  if (rInfo?.online_not_recording) allIssues.push(`Архив HDD: ${rInfo.note || "нет записи"}`);
+  const hasIssues = Boolean(allIssues.length);
+  issEl.textContent = hasIssues ? `Проблема: ${allIssues.join(" · ")}` : "Проблем не обнаружено.";
   issEl.classList.toggle("is-info", !hasIssues);
 }
 
@@ -849,11 +1003,16 @@ async function switchModalSlot(mslot) {
     $("modalCh").textContent = `CH ${String(cam.channel).padStart(2, "0")}`;
     $("modalTitle").textContent = cam.name;
     const issEl = $("modalIssues");
-    issEl.classList.add("is-info");
+    const rInfo = recInfoForKey(`${nvrId}:${cam.channel}`);
+    const recSuffix = rInfo ? ` | Архив HDD: ${rInfo.note || rInfo.status}` : "";
+    const noRecWarn = Boolean(rInfo?.online_not_recording);
+    issEl.classList.toggle("is-info", !noRecWarn);
 
     if (HAS_WEBCODECS && !state.data?.demo_mode) {
-      $("modalMeta").textContent = `Режим: LIVE RTSP H.264/H.265 (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"}`;
-      issEl.textContent = "Идёт прямой видеопоток с регистратора (RTSP 554 -> WebCodecs 25 FPS).";
+      $("modalMeta").textContent = `Режим: LIVE RTSP H.264/H.265 (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"}${recSuffix}`;
+      issEl.textContent = noRecWarn
+        ? `ВНИМАНИЕ — камера онлайн, но НЕ записывает в архив: ${rInfo.note || "нет записей за 24ч"}`
+        : "Идёт прямой видеопоток с регистратора (RTSP 554 -> WebCodecs 25 FPS).";
       const abortCtrl = new AbortController();
       state.modalMuxAbort = abortCtrl;
       runBinaryMuxStream(
@@ -869,14 +1028,16 @@ async function switchModalSlot(mslot) {
           cvs.classList.add("hidden");
           img.style.display = "block";
           img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=12&save_photo=0&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
-          issEl.textContent = "RTSP-кодек не поддерживается браузером — включён резервный MJPEG-поток.";
+          if (!noRecWarn) issEl.textContent = "RTSP-кодек не поддерживается браузером — включён резервный MJPEG-поток.";
         }
       );
     } else {
       img.style.display = "block";
       img.src = `/api/live/${encodeURIComponent(nvrId)}/${cam.channel}?stream=${state.liveQuality}&fps=12&save_photo=0&ip=${encodeURIComponent(cam.ip || "")}&name=${encodeURIComponent(cam.name || "")}&t=${Date.now()}`;
-      $("modalMeta").textContent = `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"}`;
-      issEl.textContent = "Идёт непрерывный живой поток.";
+      $("modalMeta").textContent = `Режим: LIVE (${state.liveQuality.toUpperCase()}) | IP: ${cam.ip || "—"}${recSuffix}`;
+      issEl.textContent = noRecWarn
+        ? `ВНИМАНИЕ — камера онлайн, но НЕ записывает в архив: ${rInfo.note || "нет записей за 24ч"}`
+        : "Идёт непрерывный живой поток.";
     }
     return;
   }
@@ -927,6 +1088,7 @@ async function loadState(preserveSelection = false) {
   } else {
     renderSnapGrid();
   }
+  loadRecordingStatus(false);
 }
 
 async function loadRun(dateStr, slotStr) {
@@ -1432,10 +1594,36 @@ function wireEvents() {
     const res = await api("/api/test-toast", { method: "POST", body: "{}" });
     showToast(res.ok ? "Уведомление Windows отправлено" : res.error || "Ошибка Toast");
   });
+
+  if ($("btnCheckRec")) {
+    $("btnCheckRec").addEventListener("click", () => {
+      showToast("Проверяю запись в архив HDD по всем камерам...");
+      loadRecordingStatus(true);
+    });
+  }
+  if ($("recChip")) {
+    $("recChip").addEventListener("click", () => {
+      showToast("Обновляю статус записи в архив HDD...");
+      loadRecordingStatus(true);
+    });
+  }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   applyAiDrawerState();
   wireEvents();
   loadState(false);
+  let lastWide = window.innerWidth >= 900;
+  window.addEventListener("resize", () => {
+    const isWide = window.innerWidth >= 900;
+    if (lastWide && !isWide && state.aiOpen) {
+      state.aiOpen = false;
+      applyAiDrawerState();
+    }
+    lastWide = isWide;
+  });
+
+  setInterval(() => {
+    if (!document.hidden) loadRecordingStatus(false);
+  }, 120000);
 });
