@@ -27,6 +27,7 @@ MSG_HEARTBEAT = 0
 MSG_CONFIG = 1
 MSG_FRAME = 2
 MSG_ERROR = 3
+MSG_EOF = 4
 
 
 def pack_mux_packet(msg_type: int, cam_idx: int, flags: int, ts_ms: int, payload: bytes) -> bytes:
@@ -882,3 +883,325 @@ class RtspStreamHub:
 
 
 GLOBAL_RTSP_HUB = RtspStreamHub()
+
+
+def shift_playback_path_starttime(playback_path: str, offset_sec: int) -> str:
+    """Shift starttime=... inside a Hikvision /Streaming/tracks/... playback path by +offset_sec seconds."""
+    import datetime as dt
+
+    clean = (playback_path or "").strip()
+    if offset_sec <= 0 or not clean.startswith("/Streaming/tracks/") or "?" not in clean:
+        return clean
+
+    m_st = re.search(r"([?&]starttime=)([0-9T:\-]+Z?)", clean, flags=re.IGNORECASE)
+    if not m_st:
+        return clean
+    raw_st = m_st.group(2)
+    compact = "-" not in raw_st
+    digits_st = re.sub(r"[^0-9]", "", raw_st)
+    if len(digits_st) < 14:
+        return clean
+    try:
+        st_dt = dt.datetime.strptime(digits_st[:14], "%Y%m%d%H%M%S")
+    except ValueError:
+        return clean
+
+    new_st = st_dt + dt.timedelta(seconds=int(offset_sec))
+    m_en = re.search(r"[?&]endtime=([0-9T:\-]+Z?)", clean, flags=re.IGNORECASE)
+    if m_en:
+        digits_en = re.sub(r"[^0-9]", "", m_en.group(1))
+        if len(digits_en) >= 14:
+            try:
+                en_dt = dt.datetime.strptime(digits_en[:14], "%Y%m%d%H%M%S")
+                if new_st >= en_dt - dt.timedelta(seconds=2):
+                    new_st = max(st_dt, en_dt - dt.timedelta(seconds=2))
+            except ValueError:
+                pass
+
+    suffix_z = "Z" if raw_st.upper().endswith("Z") else ""
+    fmt = "%Y%m%dT%H%M%S" if compact else "%Y-%m-%dT%H:%M:%S"
+    new_st_str = new_st.strftime(fmt) + suffix_z
+    return clean[: m_st.start(2)] + new_st_str + clean[m_st.end(2) :]
+
+
+class RtspPlaybackSession:
+    """Single-shot RTSP-over-TCP archive playback session with instant abort & TEARDOWN (zero-freeze clip switching)."""
+
+    def __init__(self) -> None:
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._session_hdr: str = ""
+        self._rtsp_url: str = ""
+        self._cseq: int = 10
+
+    def abort(self) -> None:
+        """Immediately unblock any waiting socket read and release the NVR RTSP slot."""
+        self.stop_event.set()
+        with self._lock:
+            sock = self._sock
+            self._sock = None
+            sess = self._session_hdr
+            url = self._rtsp_url
+            cseq = self._cseq
+        if sock is not None:
+            if sess and url:
+                try:
+                    sock.settimeout(0.35)
+                    td = f"TEARDOWN {url} RTSP/1.0\r\nCSeq: {cseq}\r\nSession: {sess}\r\nUser-Agent: HikAgent/3.4\r\n\r\n"
+                    sock.sendall(td.encode("utf-8"))
+                except Exception:
+                    pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _rtsp_req(
+        sock: socket.socket,
+        reader: _BufferedSocketReader,
+        cseq: int,
+        method: str,
+        url: str,
+        username: str,
+        password: str,
+        extra_headers: dict[str, str] | None = None,
+        auth_challenge: str = "",
+    ) -> tuple[int, dict[str, str], list[str], bytes, str]:
+        hdrs = {"CSeq": str(cseq), "User-Agent": "HikAgent/3.4"}
+        if extra_headers:
+            hdrs.update(extra_headers)
+        if auth_challenge and username:
+            hdrs["Authorization"] = _build_rtsp_auth(auth_challenge, method, url, username, password)
+        raw = f"{method} {url} RTSP/1.0\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
+        sock.sendall(raw.encode("utf-8"))
+        st, rh, www, body = reader.read_rtsp_response()
+        if st == 401 and www and username:
+            chosen = next((w for w in www if w.lower().startswith("digest ")), www[0])
+            cseq += 1
+            hdrs["CSeq"] = str(cseq)
+            hdrs["Authorization"] = _build_rtsp_auth(chosen, method, url, username, password)
+            raw2 = f"{method} {url} RTSP/1.0\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
+            sock.sendall(raw2.encode("utf-8"))
+            st, rh, www, body = reader.read_rtsp_response()
+            return st, rh, www, body, chosen
+        return st, rh, www, body, auth_challenge
+
+    def stream_to(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        playback_path: str,
+        scale: float,
+        write_pkt: Any,
+    ) -> None:
+        import json
+
+        clean_path = (playback_path or "").strip()
+        if not clean_path.startswith("/Streaming/tracks/"):
+            write_pkt(MSG_ERROR, 0, 0, b"Invalid playback path")
+            return
+
+        rtsp_url = f"rtsp://{host}:{port}{clean_path}"
+        sock: socket.socket | None = None
+        try:
+            sock = socket.create_connection((host, port), timeout=5.0)
+            sock.settimeout(5.0)
+            with self._lock:
+                if self.stop_event.is_set():
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    return
+                self._sock = sock
+                self._rtsp_url = rtsp_url
+
+            reader = _BufferedSocketReader(sock)
+            cseq = 1
+            auth_ch = ""
+
+            st, rh, _, body, auth_ch = self._rtsp_req(
+                sock, reader, cseq, "DESCRIBE", rtsp_url, username, password, {"Accept": "application/sdp"}, auth_ch
+            )
+            cseq += 2
+            if self.stop_event.is_set():
+                return
+            if st != 200:
+                write_pkt(MSG_ERROR, 0, 0, f"RTSP DESCRIBE HTTP {st}".encode("utf-8"))
+                return
+
+            content_base = rh.get("content-base") or rtsp_url
+            sdp = parse_sdp_video_track(body.decode("utf-8", errors="replace"), content_base)
+            track_url = sdp["track_url"]
+
+            st, rh, _, _, auth_ch = self._rtsp_req(
+                sock,
+                reader,
+                cseq,
+                "SETUP",
+                track_url,
+                username,
+                password,
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+                auth_ch,
+            )
+            cseq += 2
+            if self.stop_event.is_set():
+                return
+            if st != 200:
+                write_pkt(MSG_ERROR, 0, 0, f"RTSP SETUP HTTP {st}".encode("utf-8"))
+                return
+
+            session_hdr = (rh.get("session") or "").split(";", 1)[0].strip()
+            with self._lock:
+                self._session_hdr = session_hdr
+                self._cseq = cseq + 4
+            transport = rh.get("transport") or ""
+            m_int = re.search(r"interleaved=(\d+)", transport)
+            rtp_channel = int(m_int.group(1)) if m_int else 0
+            rtcp_channel = rtp_channel + 1
+
+            play_hdrs: dict[str, str] = {"Range": "npt=0.000-"}
+            if session_hdr:
+                play_hdrs["Session"] = session_hdr
+            clamped_scale = max(0.5, min(float(scale or 1.0), 8.0))
+            if abs(clamped_scale - 1.0) > 0.05:
+                play_hdrs["Scale"] = f"{clamped_scale:.1f}"
+
+            st, _, _, _, auth_ch = self._rtsp_req(
+                sock, reader, cseq, "PLAY", rtsp_url, username, password, play_hdrs, auth_ch
+            )
+            cseq += 2
+            if st in (400, 451, 501) and "Scale" in play_hdrs:
+                play_hdrs.pop("Scale", None)
+                st, _, _, _, auth_ch = self._rtsp_req(
+                    sock, reader, cseq, "PLAY", rtsp_url, username, password, play_hdrs, auth_ch
+                )
+                cseq += 2
+            if self.stop_event.is_set():
+                return
+            if st != 200:
+                write_pkt(MSG_ERROR, 0, 0, f"RTSP PLAY HTTP {st}".encode("utf-8"))
+                return
+
+            depack = RtpVideoDepacketizer(codec=sdp["codec"], vps=sdp["vps"], sps=sdp["sps"], pps=sdp["pps"])
+            last_codec_str = depack.codec_string
+            write_pkt(MSG_CONFIG, 0, 0, json.dumps({"codec": last_codec_str, "raw_codec": depack.codec}).encode("utf-8"))
+
+            sock.settimeout(1.0)
+            got_any_frame = False
+            sent_keyframe = False
+            last_frame_mono = time.monotonic()
+            last_hb_mono = time.monotonic()
+            last_ka_mono = time.monotonic()
+
+            while not self.stop_event.is_set():
+                now = time.monotonic()
+                if now - last_hb_mono >= 1.0:
+                    last_hb_mono = now
+                    write_pkt(MSG_HEARTBEAT, 0, 0, b"")
+                if session_hdr and now - last_ka_mono > 25.0:
+                    last_ka_mono = now
+                    try:
+                        ka = f"OPTIONS {rtsp_url} RTSP/1.0\r\nCSeq: {cseq}\r\nSession: {session_hdr}\r\nUser-Agent: HikAgent/3.4\r\n\r\n"
+                        cseq += 1
+                        sock.sendall(ka.encode("utf-8"))
+                    except OSError:
+                        break
+                try:
+                    pkt_res = reader.read_interleaved_packet()
+                except socket.timeout:
+                    idle_s = time.monotonic() - last_frame_mono
+                    if (got_any_frame and idle_s > 3.5) or (not got_any_frame and idle_s > 9.0):
+                        if got_any_frame:
+                            write_pkt(MSG_EOF, 0, 0, b"EOS")
+                        else:
+                            write_pkt(MSG_ERROR, 0, 0, b"Archive playback timed out")
+                        return
+                    continue
+                except OSError:
+                    break
+
+                if pkt_res is None:
+                    if got_any_frame:
+                        write_pkt(MSG_EOF, 0, 0, b"EOS")
+                    return
+                ch, pkt = pkt_res
+                if ch == rtcp_channel:
+                    # RTCP BYE (packet type 203) signals clean end-of-clip on Hikvision NVRs
+                    if len(pkt) >= 2 and pkt[1] == 203:
+                        write_pkt(MSG_EOF, 0, 0, b"BYE")
+                        return
+                    continue
+                if ch != rtp_channel:
+                    continue
+
+                for au, is_key, ts_ms in depack.feed_rtp(pkt, expected_pt=sdp["pt"]):
+                    if self.stop_event.is_set():
+                        return
+                    if depack.codec_string != last_codec_str:
+                        last_codec_str = depack.codec_string
+                        write_pkt(
+                            MSG_CONFIG,
+                            0,
+                            0,
+                            json.dumps({"codec": last_codec_str, "raw_codec": depack.codec}).encode("utf-8"),
+                        )
+                    if not sent_keyframe:
+                        if not is_key:
+                            continue
+                        sent_keyframe = True
+                    got_any_frame = True
+                    last_frame_mono = time.monotonic()
+                    flags = (1 if is_key else 0) | (2 if depack.codec == "h265" else 0)
+                    write_pkt(MSG_FRAME, flags, ts_ms, au)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except Exception as exc:
+            if not self.stop_event.is_set():
+                try:
+                    write_pkt(MSG_ERROR, 0, 0, str(exc)[:180].encode("utf-8", errors="replace"))
+                except Exception:
+                    pass
+        finally:
+            self.abort()
+
+
+class ArchivePlaybackManager:
+    """Guarantees at most ONE active archive RTSP session so rapid clip switching never hangs or exhausts NVR slots."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: RtspPlaybackSession | None = None
+
+    def start_new(self) -> RtspPlaybackSession:
+        new_sess = RtspPlaybackSession()
+        with self._lock:
+            old = self._active
+            self._active = new_sess
+        if old is not None:
+            old.abort()
+        return new_sess
+
+    def stop_active(self) -> None:
+        with self._lock:
+            old = self._active
+            self._active = None
+        if old is not None:
+            old.abort()
+
+    def release(self, sess: RtspPlaybackSession) -> None:
+        with self._lock:
+            if self._active is sess:
+                self._active = None
+
+
+GLOBAL_ARCHIVE_PLAYER = ArchivePlaybackManager()

@@ -454,3 +454,102 @@ def test_archive_recording_check_detects_online_not_recording_and_idle() -> None
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_archive_dates_segments_pagination_and_download() -> None:
+    """Verify monthly archive dates (dailyDistribution), paginated day segments with playbackURI, and clip download."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import xml.etree.ElementTree as ET
+
+    class FullArchiveHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send(self, code: int, data: bytes, ctype: str = "application/xml") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if self.path == "/ISAPI/System/time":
+                self._send(200, b"<Time><localTime>2026-12-10T16:25:00+05:00</localTime></Time>")
+                return
+            self._send(404, b"")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            if self.path == "/ISAPI/ContentMgmt/record/tracks/101/dailyDistribution":
+                xml = (
+                    "<trackDailyDistribution><dayList>"
+                    "<day><dayOfMonth>8</dayOfMonth><record>true</record><recordType>timing</recordType></day>"
+                    "<day><dayOfMonth>9</dayOfMonth><record>false</record></day>"
+                    "<day><dayOfMonth>10</dayOfMonth><record>true</record><recordType>motion</recordType></day>"
+                    "</dayList></trackDailyDistribution>"
+                ).encode()
+                self._send(200, xml)
+                return
+            if self.path == "/ISAPI/ContentMgmt/search":
+                root = ET.fromstring(raw)
+                pos = int(root.findtext("searchResultPostion") or "0")
+                if pos == 0:
+                    xml = (
+                        "<CMSearchResult><numOfMatches>1</numOfMatches><responseStatusStrg>MORE</responseStatusStrg>"
+                        "<matchList><searchMatchItem><trackID>101</trackID>"
+                        "<timeSpan><startTime>2026-12-10T03:00:00Z</startTime><endTime>2026-12-10T05:00:00Z</endTime></timeSpan>"
+                        "<mediaSegmentDescriptor><contentType>video</contentType>"
+                        "<playbackURI>rtsp://192.168.1.64/Streaming/tracks/101/?starttime=20261210T030000Z&amp;endtime=20261210T050000Z&amp;size=52428800</playbackURI>"
+                        "</mediaSegmentDescriptor>"
+                        "<metadataMatches><metadataDescriptor>recordType.meta.hikvision.com/timing</metadataDescriptor></metadataMatches>"
+                        "</searchMatchItem></matchList></CMSearchResult>"
+                    ).encode()
+                else:
+                    xml = (
+                        "<CMSearchResult><numOfMatches>1</numOfMatches><responseStatusStrg>OK</responseStatusStrg>"
+                        "<matchList><searchMatchItem><trackID>101</trackID>"
+                        "<timeSpan><startTime>2026-12-10T06:00:00Z</startTime><endTime>2026-12-10T06:30:00Z</endTime></timeSpan>"
+                        "<mediaSegmentDescriptor><contentType>video</contentType>"
+                        "<playbackURI>rtsp://192.168.1.64/Streaming/tracks/101/?starttime=20261210T060000Z&amp;endtime=20261210T063000Z&amp;size=10485760</playbackURI>"
+                        "</mediaSegmentDescriptor>"
+                        "<metadataMatches><metadataDescriptor>recordType.meta.hikvision.com/motion</metadataDescriptor></metadataMatches>"
+                        "</searchMatchItem></matchList></CMSearchResult>"
+                    ).encode()
+                self._send(200, xml)
+                return
+            if self.path == "/ISAPI/ContentMgmt/download":
+                self._send(200, b"\x00\x00\x00\x18ftypmp42" + b"X" * 512, "video/mp4")
+                return
+            self._send(404, b"")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FullArchiveHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = {"nvr": {**DEFAULT_NVR_TEMPLATE, "host": "127.0.0.1", "port": port, "username": "admin", "password": "pw"}}
+        hv = HikvisionClient(cfg)
+
+        d_res = hv.get_archive_dates_for_month(1, 2026, 12, timeout=5)
+        assert d_res["ok"] is True
+        assert [x["date"] for x in d_res["dates"]] == ["2026-12-10", "2026-12-08"]
+
+        s_res = hv.list_archive_segments(1, "2026-12-10", timeout=5)
+        assert s_res["ok"] is True
+        assert s_res["count"] == 2
+        # UTC 03:00..05:00 + 05:00 offset -> local 08:00:00..10:00:00
+        assert s_res["segments"][0]["start_hms"] == "08:00:00"
+        assert s_res["segments"][0]["end_hms"] == "10:00:00"
+        assert s_res["segments"][0]["size_mb"] == 50.0
+        assert s_res["segments"][0]["record_type"] == "timing"
+        assert s_res["segments"][0]["playback_path"].startswith("/Streaming/tracks/101/")
+        assert s_res["segments"][1]["start_hms"] == "11:00:00"
+        assert s_res["segments"][1]["record_type"] == "motion"
+
+        st, raw, err = hv.download_archive_clip(s_res["segments"][0]["playback_path"], timeout=5)
+        assert st == 200 and err == "" and len(raw) > 500
+    finally:
+        srv.shutdown()
+        srv.server_close()

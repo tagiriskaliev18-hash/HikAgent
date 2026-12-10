@@ -90,6 +90,20 @@ def test_server_endpoints_multi_nvr_and_security(tmp_path: Path) -> None:
         assert rec_data["summary"]["total"] == 10
         assert rec_data["summary"]["online_not_recording"] == 1
 
+        # Archive dates, segments & stop endpoints (demo mode)
+        r_ad = requests.get(f"{base}/api/archive/dates?nvr=demo-office&channel=1&year=2026&month=12", timeout=5)
+        assert r_ad.status_code == 200
+        assert r_ad.json()["ok"] is True and len(r_ad.json()["dates"]) >= 1
+
+        r_as = requests.get(f"{base}/api/archive/segments?nvr=demo-office&channel=1&date=2026-12-10", timeout=5)
+        assert r_as.status_code == 200
+        as_data = r_as.json()
+        assert as_data["ok"] is True and as_data["count"] == 6
+        assert as_data["segments"][0]["playback_path"].startswith("/Streaming/tracks/101/")
+
+        r_stop = requests.post(f"{base}/api/archive/stop", json={}, timeout=5)
+        assert r_stop.status_code == 200 and r_stop.json()["ok"] is True
+
         # Multi-NVR CRUD: add 2 NVRs with different passwords + channel override + delete
         r_add1 = requests.post(
             f"{base}/api/nvrs",

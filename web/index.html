@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Hikvision Monitor — Live-камеры и Снимки</title>
-  <link rel="icon" href="/icon.ico?v=3.3" />
-  <link rel="stylesheet" href="/styles.css?v=3.3" />
+  <title>Hikvision Monitor — Live-камеры, Архив и Снимки</title>
+  <link rel="icon" href="/icon.ico?v=3.4" />
+  <link rel="stylesheet" href="/styles.css?v=3.4" />
 </head>
 <body>
   <header class="topbar">
@@ -15,6 +15,9 @@
       <nav class="dept-nav" aria-label="Разделы приложения">
         <button id="tabLive" class="dept-btn active" data-section="live" type="button">
           <span class="dot dot-live"></span>Live-камеры
+        </button>
+        <button id="tabArchive" class="dept-btn" data-section="archive" type="button">
+          <span class="dot dot-ok"></span>Архив
         </button>
         <button id="tabSnaps" class="dept-btn" data-section="snapshots" type="button">
           <span class="dot dot-cyan"></span>Снимки
@@ -83,7 +86,97 @@
         <div id="liveGrid" class="camera-grid cols-3"></div>
       </div>
 
-      <!-- SECTION 2: SNAPSHOTS ARCHIVE -->
+      <!-- SECTION 2: VIDEO ARCHIVE PLAYBACK -->
+      <div id="secArchive" class="section-view hidden">
+        <div class="section-toolbar">
+          <div class="toolbar-left">
+            <div class="section-heading">
+              <h1>Архив записей NVR</h1>
+              <span id="archSummaryText" class="mono muted small-note">Выберите камеру и дату для просмотра видеоархива</span>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <label class="ctrl-inline">
+              <span class="muted">Камера</span>
+              <select id="archCamSelect" class="select mono arch-cam-select"></select>
+            </label>
+            <div class="arch-date-nav">
+              <button id="btnArchPrevDay" class="btn btn-xs btn-ghost" type="button" title="Предыдущий день">◀</button>
+              <input id="archDateInput" type="date" class="input mono arch-date-input" aria-label="Дата архива" />
+              <button id="btnArchNextDay" class="btn btn-xs btn-ghost" type="button" title="Следующий день">▶</button>
+            </div>
+            <button id="btnArchRefresh" class="btn btn-xs btn-ghost" type="button" title="Обновить список записей с NVR">Обновить</button>
+          </div>
+        </div>
+
+        <!-- Available Archive Dates Strip (Calendar Days with Recorded Footage) -->
+        <div class="arch-dates-bar">
+          <div class="arch-month-nav">
+            <button id="btnArchPrevMonth" class="btn btn-xs btn-ghost" type="button" title="Предыдущий месяц">◀</button>
+            <span id="archMonthLabel" class="mono arch-month-label">—</span>
+            <button id="btnArchNextMonth" class="btn btn-xs btn-ghost" type="button" title="Следующий месяц">▶</button>
+          </div>
+          <div id="archDatesStrip" class="arch-dates-strip" role="list" aria-label="Даты с записями в архиве"></div>
+        </div>
+
+        <div class="arch-layout">
+          <div class="arch-player-col">
+            <div class="arch-stage">
+              <img id="archPreviewImg" class="arch-preview-img hidden" src="" alt="Превью архива" />
+              <canvas id="archCanvas" class="arch-canvas hidden"></canvas>
+              <div id="archPlayBadge" class="arch-hud-badge arch-hud-left mono">Готов</div>
+              <div id="archTimeBadge" class="arch-hud-badge arch-hud-right mono">--:--:--</div>
+              <div id="archEmptyOverlay" class="arch-empty-overlay">
+                <div id="archOverlayText" class="mono">Выберите запись в списке справа или кликните по шкале времени</div>
+              </div>
+            </div>
+
+            <!-- 24-Hour Interactive Timeline -->
+            <div class="arch-timeline-card">
+              <div class="arch-timeline-head">
+                <span class="mono muted">Шкала суток (кликните по времени для перехода)</span>
+                <span id="archHoverTime" class="mono cyan"></span>
+              </div>
+              <div id="archTimelineBar" class="arch-timeline-bar" role="slider" aria-label="Шкала времени архива" tabindex="0">
+                <div id="archTimelineSegs" class="arch-timeline-segs"></div>
+                <div id="archPlayhead" class="arch-playhead hidden"></div>
+              </div>
+              <div class="arch-timeline-ticks mono">
+                <span>00:00</span><span>04:00</span><span>08:00</span><span>12:00</span><span>16:00</span><span>20:00</span><span>24:00</span>
+              </div>
+            </div>
+
+            <!-- Playback Controls -->
+            <div class="arch-controls">
+              <div class="arch-ctrl-group">
+                <button id="btnArchPlayPause" class="btn btn-xs btn-primary" type="button">▶ Играть</button>
+                <button id="btnArchStop" class="btn btn-xs btn-ghost" type="button">⏹ Стоп</button>
+                <button id="btnArchBack30" class="btn btn-xs btn-ghost mono" type="button">-30с</button>
+                <button id="btnArchFwd30" class="btn btn-xs btn-ghost mono" type="button">+30с</button>
+              </div>
+              <div class="arch-ctrl-group">
+                <div class="seg-group" role="group" aria-label="Скорость воспроизведения">
+                  <button class="seg-btn active" data-arch-speed="1" type="button">1×</button>
+                  <button class="seg-btn" data-arch-speed="2" type="button">2×</button>
+                  <button class="seg-btn" data-arch-speed="4" type="button">4×</button>
+                </div>
+                <button id="btnArchSnap" class="btn btn-xs btn-ghost" type="button" title="Сохранить текущий кадр архива как JPG">Кадр JPG</button>
+                <button id="btnArchDownload" class="btn btn-xs btn-ghost" type="button" title="Скачать выбранный видеофрагмент с NVR">Скачать клип</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="arch-list-col">
+            <div class="arch-list-head">
+              <span>Записи за дату</span>
+              <span id="archSegCount" class="mono muted">0</span>
+            </div>
+            <div id="archSegList" class="arch-seg-list"></div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- SECTION 3: SNAPSHOTS ARCHIVE -->
       <div id="secSnapshots" class="section-view hidden">
         <div class="section-toolbar">
           <div class="toolbar-left">
@@ -209,6 +302,7 @@
       </details>
 
       <div class="modal-foot">
+        <button id="btnOpenCamArchive" class="btn btn-ghost" type="button">Открыть в архиве</button>
         <button id="btnRecaptureOne" class="btn btn-primary" type="button">Сохранить фото в архив</button>
         <button id="btnDiagCam" class="btn btn-ghost" type="button">Диагностика сети</button>
         <button id="btnAskAboutCam" class="btn btn-ghost" type="button">Спросить ИИ о камере</button>
@@ -348,6 +442,6 @@
   </div>
 
   <div id="toastBar" class="toast-bar hidden"></div>
-  <script src="/app.js?v=3.3"></script>
+  <script src="/app.js?v=3.4"></script>
 </body>
 </html>

@@ -30,7 +30,15 @@ from .config import (
 from .demo import DEMO_NVRS, ensure_demo_archive
 from .hikvision import HikvisionClient, open_nvr_ie, probe_nvr_ports
 from .notifier import send_windows_toast
-from .rtsp_stream import GLOBAL_RTSP_HUB, MSG_ERROR, MSG_HEARTBEAT, pack_mux_packet
+from .rtsp_stream import (
+    GLOBAL_ARCHIVE_PLAYER,
+    GLOBAL_RTSP_HUB,
+    MSG_EOF,
+    MSG_ERROR,
+    MSG_HEARTBEAT,
+    pack_mux_packet,
+    shift_playback_path_starttime,
+)
 from .scheduler import get_tasks_status, install_tasks, remove_tasks
 
 WEB_DIR = BASE_DIR / "web"
@@ -59,6 +67,9 @@ _CLIENT_CACHE: dict[tuple[Any, ...], HikvisionClient] = {}
 _REC_CACHE_LOCK = threading.Lock()
 _REC_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _REC_CACHE_TTL = 60.0
+_ARCH_DATES_CACHE_LOCK = threading.Lock()
+_ARCH_DATES_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ARCH_DATES_TTL = 60.0
 
 
 def _get_cached_client(cfg: dict[str, Any], nvr: dict[str, Any]) -> HikvisionClient:
@@ -418,6 +429,83 @@ def _build_recording_payload(
     }
 
 
+def _build_demo_archive_dates(year: int, month: int) -> dict[str, Any]:
+    import datetime as dt
+
+    today = dt.date.today()
+    dates: list[dict[str, Any]] = []
+    # Populate up to 10 recent days in requested month
+    for day in range(1, 32):
+        try:
+            d = dt.date(year, month, day)
+        except ValueError:
+            continue
+        if d > today:
+            continue
+        if (today - d).days <= 12:
+            dates.append({"date": d.isoformat(), "day": day, "record_type": "timing"})
+    dates.sort(key=lambda x: x["date"], reverse=True)
+    return {"ok": True, "demo_mode": True, "year": year, "month": month, "dates": dates, "source": "demo", "error": None}
+
+
+def _build_demo_archive_segments(channel: int, date_str: str) -> dict[str, Any]:
+    """Realistic demo segments (with a gap 10:30-11:15 and motion clip) for UI testing without NVR."""
+    raw = [
+        ("00:00:00", "04:00:00", "timing", "Непрерывная", 940.2),
+        ("04:00:00", "08:00:00", "timing", "Непрерывная", 982.5),
+        ("08:00:00", "10:30:00", "timing", "Непрерывная", 615.0),
+        ("11:15:00", "11:42:30", "motion", "Движение", 118.4),
+        ("11:45:00", "14:00:00", "timing", "Непрерывная", 540.8),
+        ("14:00:00", "16:15:00", "timing", "Непрерывная", 522.1),
+    ]
+    segs: list[dict[str, Any]] = []
+    tot_dur = 0
+    for idx, (s_hms, e_hms, rtype, rlbl, sz_mb) in enumerate(raw):
+        sh, sm, ss = [int(x) for x in s_hms.split(":")]
+        eh, em, es = [int(x) for x in e_hms.split(":")]
+        s_sec = sh * 3600 + sm * 60 + ss
+        e_sec = eh * 3600 + em * 60 + es
+        dur = max(1, e_sec - s_sec)
+        tot_dur += dur
+        compact_d = date_str.replace("-", "")
+        segs.append(
+            {
+                "id": f"demo_{channel}_{idx}",
+                "channel": int(channel),
+                "track_id": int(channel) * 100 + 1,
+                "start_local": f"{date_str} {s_hms}",
+                "end_local": f"{date_str} {e_hms}",
+                "start_hms": s_hms,
+                "end_hms": e_hms,
+                "raw_start": f"{date_str}T{s_hms}Z",
+                "raw_end": f"{date_str}T{e_hms}Z",
+                "raw_shift_sec": 0,
+                "start_sec": s_sec,
+                "end_sec": e_sec,
+                "duration_sec": dur,
+                "timeline_left_pct": round(s_sec / 864.0, 3),
+                "timeline_width_pct": round(max(0.25, dur / 864.0), 3),
+                "record_type": rtype,
+                "record_label": rlbl,
+                "size_bytes": int(sz_mb * 1024 * 1024),
+                "size_mb": sz_mb,
+                "playback_path": f"/Streaming/tracks/{int(channel) * 100 + 1}/?starttime={compact_d}T{s_hms.replace(':', '')}Z&endtime={compact_d}T{e_hms.replace(':', '')}Z",
+            }
+        )
+    return {
+        "ok": True,
+        "demo_mode": True,
+        "channel": int(channel),
+        "date": date_str,
+        "nvr_time": f"{date_str} {time.strftime('%H:%M:%S')}",
+        "raw_shift_sec": 0,
+        "total_duration_sec": tot_dur,
+        "count": len(segs),
+        "segments": segs,
+        "error": None,
+    }
+
+
 def _parse_nvr_and_channel(tail: str) -> tuple[str | None, int | None]:
     parts = [p for p in tail.strip("/").split("/") if p]
     if len(parts) == 1 and parts[0].isdigit():
@@ -707,6 +795,168 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 self._send_json(200, _build_recording_payload(cfg_path, selected_nvr=sel_nvr, force_refresh=force))
                 return
 
+            if path == "/api/archive/dates":
+                import datetime as dt
+
+                cfg = load_config(cfg_path)
+                nvr_id = (qs.get("nvr", [""])[0]).strip() or None
+                ch_s = (qs.get("channel", ["1"])[0]).strip()
+                ch = int(ch_s) if ch_s.isdigit() else 1
+                today = dt.date.today()
+                year_s = (qs.get("year", [str(today.year)])[0]).strip()
+                month_s = (qs.get("month", [str(today.month)])[0]).strip()
+                year = int(year_s) if year_s.isdigit() else today.year
+                month = int(month_s) if month_s.isdigit() and 1 <= int(month_s) <= 12 else today.month
+                force = (qs.get("refresh", ["0"])[0]).strip() in ("1", "true", "yes")
+
+                if not is_nvr_configured(cfg):
+                    self._send_json(200, _build_demo_archive_dates(year, month))
+                    return
+                nvr = get_nvr_by_id(cfg, None if nvr_id == "all" else nvr_id)
+                if not nvr:
+                    self._send_json(404, {"ok": False, "error": "Регистратор не найден", "dates": []})
+                    return
+                ckey = f"{nvr['id']}:{ch}:{year:04d}-{month:02d}"
+                now_m = time.monotonic()
+                if not force:
+                    with _ARCH_DATES_CACHE_LOCK:
+                        hit = _ARCH_DATES_CACHE.get(ckey)
+                        if hit and (now_m - hit[0]) < _ARCH_DATES_TTL:
+                            self._send_json(200, hit[1])
+                            return
+                hv = _get_cached_client(cfg, nvr)
+                res = hv.get_archive_dates_for_month(ch, year, month, timeout=6)
+                res["nvr_id"] = nvr["id"]
+                res["channel"] = ch
+                res["demo_mode"] = False
+                if res.get("ok"):
+                    with _ARCH_DATES_CACHE_LOCK:
+                        _ARCH_DATES_CACHE[ckey] = (now_m, res)
+                self._send_json(200, res)
+                return
+
+            if path == "/api/archive/segments":
+                import datetime as dt
+
+                cfg = load_config(cfg_path)
+                nvr_id = (qs.get("nvr", [""])[0]).strip() or None
+                ch_s = (qs.get("channel", ["1"])[0]).strip()
+                ch = int(ch_s) if ch_s.isdigit() else 1
+                date_s = (qs.get("date", [dt.date.today().isoformat()])[0]).strip()
+
+                if not is_nvr_configured(cfg):
+                    self._send_json(200, _build_demo_archive_segments(ch, date_s))
+                    return
+                nvr = get_nvr_by_id(cfg, None if nvr_id == "all" else nvr_id)
+                if not nvr:
+                    self._send_json(404, {"ok": False, "error": "Регистратор не найден", "segments": []})
+                    return
+                hv = _get_cached_client(cfg, nvr)
+                res = hv.list_archive_segments(ch, date_s, timeout=8)
+                res["nvr_id"] = nvr["id"]
+                res["nvr_name"] = nvr["name"]
+                res["host"] = nvr.get("host", "")
+                res["demo_mode"] = False
+                self._send_json(200, res)
+                return
+
+            if path == "/api/archive/play":
+                cfg = load_config(cfg_path)
+                nvr_id = (qs.get("nvr", [""])[0]).strip() or None
+                pb_path = (qs.get("path", [""])[0]).strip()
+                try:
+                    scale = float(qs.get("scale", ["1"])[0])
+                except ValueError:
+                    scale = 1.0
+                try:
+                    offset_sec = max(0, int(qs.get("offset_sec", ["0"])[0]))
+                except ValueError:
+                    offset_sec = 0
+
+                if not pb_path.startswith("/Streaming/tracks/"):
+                    self._send_json(400, {"ok": False, "error": "Некорректный путь записи архива"})
+                    return
+                if not is_nvr_configured(cfg):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(pack_mux_packet(MSG_ERROR, 0, 0, 0, b"DEMO"))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                nvr = get_nvr_by_id(cfg, None if nvr_id == "all" else nvr_id)
+                if not nvr:
+                    self._send_json(404, {"ok": False, "error": "Регистратор не найден"})
+                    return
+
+                shifted_path = shift_playback_path_starttime(pb_path, offset_sec) if offset_sec > 0 else pb_path
+                # Immediately abort any previous archive RTSP session so clip switching NEVER hangs!
+                sess = GLOBAL_ARCHIVE_PLAYER.start_new()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def _write_pkt(msg_type: int, flags: int, ts_ms: int, payload: bytes) -> None:
+                    self.wfile.write(pack_mux_packet(msg_type, 0, flags, ts_ms, payload))
+                    self.wfile.flush()
+
+                try:
+                    _write_pkt(MSG_HEARTBEAT, 0, 0, b"")
+                    sess.stream_to(
+                        host=str(nvr.get("host") or "").strip(),
+                        port=int(nvr.get("rtsp_port") or 554),
+                        username=str(nvr.get("username") or "admin").strip(),
+                        password=str(nvr.get("password") or ""),
+                        playback_path=shifted_path,
+                        scale=scale,
+                        write_pkt=_write_pkt,
+                    )
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    sess.abort()
+                finally:
+                    GLOBAL_ARCHIVE_PLAYER.release(sess)
+                return
+
+            if path == "/api/archive/download":
+                cfg = load_config(cfg_path)
+                nvr_id = (qs.get("nvr", [""])[0]).strip() or None
+                pb_path = (qs.get("path", [""])[0]).strip()
+                fname_raw = (qs.get("name", ["archive_clip.mp4"])[0]).strip()
+                safe_fname = "".join(c if (c.isalnum() or c in "._-") else "_" for c in fname_raw)[:80] or "archive_clip.mp4"
+                if not safe_fname.lower().endswith(".mp4"):
+                    safe_fname += ".mp4"
+                if not pb_path.startswith("/Streaming/tracks/"):
+                    self._send_json(400, {"ok": False, "error": "Некорректный путь записи архива"})
+                    return
+                if not is_nvr_configured(cfg):
+                    self._send_json(400, {"ok": False, "error": "Скачивание доступно только при подключении реального NVR"})
+                    return
+                nvr = get_nvr_by_id(cfg, None if nvr_id == "all" else nvr_id)
+                if not nvr:
+                    self._send_json(404, {"ok": False, "error": "Регистратор не найден"})
+                    return
+                hv = _get_cached_client(cfg, nvr)
+                st, raw_clip, err = hv.download_archive_clip(pb_path, timeout=45)
+                if st != 200 or not raw_clip:
+                    self._send_json(502, {"ok": False, "error": err or "Не удалось скачать видео с регистратора"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_fname}"')
+                self.send_header("Content-Length", str(len(raw_clip)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw_clip)
+                return
+
             if path == "/api/dates":
                 sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
                 cfg = load_config(cfg_path)
@@ -733,7 +983,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "3.3", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "3.4", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
@@ -987,6 +1237,11 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                     self._send_json(200, res)
                     return
                 self._send_json(200, {"ok": True, "tasks_status": get_tasks_status()})
+                return
+
+            if path == "/api/archive/stop":
+                GLOBAL_ARCHIVE_PLAYER.stop_active()
+                self._send_json(200, {"ok": True})
                 return
 
             if path == "/api/test-toast":

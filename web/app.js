@@ -1,7 +1,7 @@
 const HAS_WEBCODECS = typeof window.VideoDecoder === "function" && typeof window.EncodedVideoChunk === "function";
 
 const state = {
-  section: "live", // "live" | "snapshots"
+  section: "live", // "live" | "archive" | "snapshots"
   activeNvr: "all",
   data: null,
   run: null,
@@ -27,6 +27,26 @@ const state = {
   recording: null,
   recordingByKey: {},
   recordingLoading: false,
+  // Video Archive Playback (zero-freeze clip & date switching)
+  archCamKey: "",
+  archDate: "",
+  archYear: new Date().getFullYear(),
+  archMonth: new Date().getMonth() + 1,
+  archDates: [],
+  archSegments: [],
+  archActiveSeg: null,
+  archOffsetSec: 0,
+  archCurrentSec: 0,
+  archScale: 1,
+  archPlaying: false,
+  archPlayGen: 0,
+  archAbortCtrl: null,
+  archDecoder: null,
+  archSwitchTimer: null,
+  archDemoTimer: null,
+  archListAbort: null,
+  archDatesAbort: null,
+  archSegmentsCache: new Map(),
   chatHistory: [],
   aiOpen: window.innerWidth >= 1260,
 };
@@ -76,15 +96,23 @@ function applyAiDrawerState() {
 }
 
 function switchSection(sec) {
+  if (state.section === "archive" && sec !== "archive") {
+    stopArchivePlayback(true);
+  }
   state.section = sec;
   $("tabLive").classList.toggle("active", sec === "live");
+  if ($("tabArchive")) $("tabArchive").classList.toggle("active", sec === "archive");
   $("tabSnaps").classList.toggle("active", sec === "snapshots");
   $("secLive").classList.toggle("hidden", sec !== "live");
+  if ($("secArchive")) $("secArchive").classList.toggle("hidden", sec !== "archive");
   $("secSnapshots").classList.toggle("hidden", sec !== "snapshots");
 
   if (sec === "live") {
     renderLiveGrid();
     scheduleLiveTick(250);
+  } else if (sec === "archive") {
+    clearLiveTimer();
+    openArchiveSection();
   } else {
     clearLiveTimer();
     renderSnapGrid();
@@ -222,6 +250,7 @@ function renderRecordingUI() {
     }).length;
     if ($("liveProbCnt")) $("liveProbCnt").textContent = liveProb;
   }
+  if (state.section === "archive") renderArchCamSelect();
 }
 
 async function loadRecordingStatus(forceRefresh = false) {
@@ -1085,10 +1114,679 @@ async function loadState(preserveSelection = false) {
   if (state.section === "live") {
     renderLiveGrid();
     scheduleLiveTick(400);
+  } else if (state.section === "archive") {
+    openArchiveSection();
   } else {
     renderSnapGrid();
   }
   loadRecordingStatus(false);
+}
+
+/* ---------------- VIDEO ARCHIVE PLAYBACK (ZERO-FREEZE) ---------------- */
+const _RU_MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+const _RU_MONTHS_SHORT = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+function localIsoToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function fmtSecHms(totalSec) {
+  const s = Math.max(0, Math.min(86399, Math.floor(totalSec || 0)));
+  const hh = String(Math.floor(s / 3600)).padStart(2, "0");
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function fmtDurationRu(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}ч ${String(m).padStart(2, "0")}м`;
+  if (m > 0) return `${m}м ${String(r).padStart(2, "0")}с`;
+  return `${r}с`;
+}
+
+function setArchHud(badgeText, stateClass = "", overlayText = "") {
+  const b = $("archPlayBadge");
+  if (b) {
+    b.textContent = badgeText;
+    b.className = `arch-hud-badge arch-hud-left mono ${stateClass}`.trim();
+  }
+  const ov = $("archEmptyOverlay");
+  const ovTxt = $("archOverlayText");
+  if (ov && ovTxt) {
+    if (overlayText) {
+      ovTxt.textContent = overlayText;
+      ov.classList.remove("hidden");
+    } else {
+      ov.classList.add("hidden");
+    }
+  }
+}
+
+function updateArchPlayheadUI() {
+  const ph = $("archPlayhead");
+  const tb = $("archTimeBadge");
+  if (tb) {
+    tb.textContent = state.archDate ? `${state.archDate} ${fmtSecHms(state.archCurrentSec)}` : "--:--:--";
+  }
+  if (ph) {
+    if (state.archActiveSeg) {
+      const pct = Math.max(0, Math.min(100, (state.archCurrentSec / 86400) * 100));
+      ph.style.left = `${pct}%`;
+      ph.classList.remove("hidden");
+    } else {
+      ph.classList.add("hidden");
+    }
+  }
+  const pp = $("btnArchPlayPause");
+  if (pp) pp.textContent = state.archPlaying ? "⏸ Пауза" : "▶ Играть";
+}
+
+function stopArchivePlayback(notifyServer = true) {
+  state.archPlayGen += 1;
+  if (state.archSwitchTimer) {
+    clearTimeout(state.archSwitchTimer);
+    state.archSwitchTimer = null;
+  }
+  if (state.archDemoTimer) {
+    clearInterval(state.archDemoTimer);
+    state.archDemoTimer = null;
+  }
+  if (state.archAbortCtrl) {
+    try { state.archAbortCtrl.abort(); } catch {}
+    state.archAbortCtrl = null;
+  }
+  if (state.archDecoder) {
+    try { if (state.archDecoder.state !== "closed") state.archDecoder.close(); } catch {}
+    state.archDecoder = null;
+  }
+  state.archPlaying = false;
+  updateArchPlayheadUI();
+  if (notifyServer && !state.data?.demo_mode) {
+    fetch("/api/archive/stop", { method: "POST", body: "{}", keepalive: true }).catch(() => {});
+  }
+}
+
+function getSelectedArchCam() {
+  const cams = state.run?.cameras || [];
+  if (!cams.length) return null;
+  const parts = String(state.archCamKey || "").split(":");
+  if (parts.length === 2) {
+    const found = cams.find((c) => (c.nvr_id || state.activeNvr || "nvr-1") === parts[0] && String(c.channel) === parts[1]);
+    if (found) return found;
+  }
+  return cams[0];
+}
+
+function renderArchCamSelect() {
+  const sel = $("archCamSelect");
+  if (!sel) return;
+  const cams = state.run?.cameras || [];
+  sel.innerHTML = "";
+  if (!cams.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Нет камер";
+    sel.appendChild(opt);
+    state.archCamKey = "";
+    return;
+  }
+  const multiNvr = (state.data?.nvrs || []).length > 1 && state.activeNvr === "all";
+  let matched = false;
+  for (const c of cams) {
+    const nid = c.nvr_id || state.activeNvr || "nvr-1";
+    const key = `${nid}:${c.channel}`;
+    const rInfo = recInfoForKey(key);
+    const recMark = rInfo?.status === "recording" ? " [REC]" : rInfo?.online_not_recording ? " [НЕТ ЗАП.]" : "";
+    const opt = document.createElement("option");
+    opt.value = key;
+    const prefix = multiNvr && c.nvr_name ? `${c.nvr_name} · ` : "";
+    opt.textContent = `${prefix}CH ${String(c.channel).padStart(2, "0")} ${c.name}${recMark}`;
+    if (key === state.archCamKey) matched = true;
+    sel.appendChild(opt);
+  }
+  if (!matched) {
+    const c0 = cams[0];
+    state.archCamKey = `${c0.nvr_id || state.activeNvr || "nvr-1"}:${c0.channel}`;
+  }
+  sel.value = state.archCamKey;
+}
+
+function renderArchDatesStrip() {
+  const label = $("archMonthLabel");
+  if (label) label.textContent = `${_RU_MONTHS[(state.archMonth - 1) % 12]} ${state.archYear}`;
+  const strip = $("archDatesStrip");
+  if (!strip) return;
+  strip.innerHTML = "";
+  const dates = state.archDates || [];
+  if (!dates.length) {
+    const empty = document.createElement("span");
+    empty.className = "mono muted small-note";
+    empty.textContent = "За этот месяц записей в архиве не найдено";
+    strip.appendChild(empty);
+    return;
+  }
+  for (const item of dates) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `arch-date-chip ${item.date === state.archDate ? "active" : ""}`;
+    const mIdx = Number(item.date.slice(5, 7)) - 1;
+    const dayNum = Number(item.date.slice(8, 10));
+    btn.innerHTML = `<span class="dot dot-ok"></span><span>${dayNum} ${_RU_MONTHS_SHORT[mIdx] || ""}</span>`;
+    btn.title = `Открыть записи архива за ${item.date}`;
+    btn.addEventListener("click", () => selectArchDate(item.date));
+    strip.appendChild(btn);
+  }
+}
+
+async function loadArchiveDates(forceRefresh = false) {
+  const cam = getSelectedArchCam();
+  if (!cam) return;
+  if (state.archDatesAbort) {
+    try { state.archDatesAbort.abort(); } catch {}
+  }
+  const ctrl = new AbortController();
+  state.archDatesAbort = ctrl;
+  const nid = cam.nvr_id || state.activeNvr || "nvr-1";
+  const label = $("archMonthLabel");
+  if (label) label.textContent = `${_RU_MONTHS[(state.archMonth - 1) % 12]} ${state.archYear}`;
+  try {
+    const url = `/api/archive/dates?nvr=${encodeURIComponent(nid)}&channel=${cam.channel}&year=${state.archYear}&month=${state.archMonth}&refresh=${forceRefresh ? 1 : 0}`;
+    const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    const data = await res.json();
+    if (ctrl.signal.aborted) return;
+    state.archDates = data.dates || [];
+    renderArchDatesStrip();
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      state.archDates = [];
+      renderArchDatesStrip();
+    }
+  }
+}
+
+function renderArchTimelineAndList() {
+  const segs = state.archSegments || [];
+  const tlBox = $("archTimelineSegs");
+  const listBox = $("archSegList");
+  const cntEl = $("archSegCount");
+  if (cntEl) cntEl.textContent = String(segs.length);
+
+  if (tlBox) {
+    tlBox.innerHTML = "";
+    for (const s of segs) {
+      const div = document.createElement("div");
+      const active = state.archActiveSeg && state.archActiveSeg.id === s.id;
+      div.className = `arch-tl-seg type-${s.record_type || "timing"} ${active ? "is-active" : ""}`.trim();
+      div.style.left = `${s.timeline_left_pct}%`;
+      div.style.width = `${s.timeline_width_pct}%`;
+      tlBox.appendChild(div);
+    }
+  }
+
+  if (listBox) {
+    listBox.innerHTML = "";
+    if (!segs.length) {
+      listBox.innerHTML = `<div class="muted mono small-note" style="padding:16px 8px;">Записей за ${state.archDate || "выбранную дату"} не найдено. Выберите другую дату на панели выше.</div>`;
+      return;
+    }
+    // Show newest clips at top for fast incident lookup
+    const ordered = [...segs].reverse();
+    for (const seg of ordered) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const active = state.archActiveSeg && state.archActiveSeg.id === seg.id;
+      btn.className = `arch-seg-item ${active ? "active" : ""}`;
+      btn.dataset.segId = seg.id;
+      const szTxt = seg.size_mb ? `${seg.size_mb} МБ` : "";
+      btn.innerHTML = `
+        <div class="arch-seg-top">
+          <span class="mono">${seg.start_hms} — ${seg.end_hms}</span>
+          <span class="arch-type-pill type-${seg.record_type || "timing"}">${seg.record_label || "Запись"}</span>
+        </div>
+        <div class="arch-seg-meta mono">
+          <span>Длительность: ${fmtDurationRu(seg.duration_sec)}</span>
+          <span>${szTxt}</span>
+        </div>
+      `;
+      btn.addEventListener("click", () => playArchiveSegment(seg, 0));
+      listBox.appendChild(btn);
+    }
+  }
+}
+
+function highlightActiveArchSegment() {
+  const activeId = state.archActiveSeg?.id || "";
+  document.querySelectorAll("#archSegList .arch-seg-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.segId === activeId);
+  });
+  const segs = state.archSegments || [];
+  const tlNodes = document.querySelectorAll("#archTimelineSegs .arch-tl-seg");
+  tlNodes.forEach((node, idx) => {
+    node.classList.toggle("is-active", Boolean(segs[idx] && segs[idx].id === activeId));
+  });
+}
+
+async function loadArchiveSegments(forceRefresh = false) {
+  const cam = getSelectedArchCam();
+  if (!cam || !state.archDate) return;
+  stopArchivePlayback(true);
+  state.archActiveSeg = null;
+  state.archOffsetSec = 0;
+  state.archCurrentSec = 0;
+  updateArchPlayheadUI();
+
+  const img = $("archPreviewImg");
+  const cvs = $("archCanvas");
+  if (cvs) cvs.classList.add("hidden");
+  if (img) {
+    if (cam.image_url) {
+      img.src = `${cam.image_url}?t=${Date.now()}`;
+      img.classList.remove("hidden");
+    } else {
+      img.classList.add("hidden");
+    }
+  }
+
+  const nid = cam.nvr_id || state.activeNvr || "nvr-1";
+  const cacheKey = `${nid}:${cam.channel}:${state.archDate}`;
+  if (!forceRefresh && state.archSegmentsCache.has(cacheKey)) {
+    const cached = state.archSegmentsCache.get(cacheKey);
+    state.archSegments = cached.segments || [];
+    $("archSummaryText").textContent = cached.count
+      ? `${cached.count} фрагм. · всего ${fmtDurationRu(cached.total_duration_sec)}`
+      : `За ${state.archDate} записей в архиве нет`;
+    renderArchTimelineAndList();
+    setArchHud("Готов", "", state.archSegments.length ? "Нажмите на любую запись справа или кликните по шкале" : `За ${state.archDate} записей в архиве нет`);
+    return;
+  }
+
+  if (state.archListAbort) {
+    try { state.archListAbort.abort(); } catch {}
+  }
+  const ctrl = new AbortController();
+  state.archListAbort = ctrl;
+  $("archSummaryText").textContent = `Загружаю архив CH ${String(cam.channel).padStart(2, "0")} за ${state.archDate}...`;
+  setArchHud("Поиск...", "", "Загружаю список записей с NVR...");
+  $("archSegList").innerHTML = `<div class="muted mono small-note" style="padding:14px 8px;">Запрос архива с NVR...</div>`;
+
+  try {
+    const url = `/api/archive/segments?nvr=${encodeURIComponent(nid)}&channel=${cam.channel}&date=${encodeURIComponent(state.archDate)}`;
+    const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    const data = await res.json();
+    if (ctrl.signal.aborted) return;
+    if (!data.ok) {
+      state.archSegments = [];
+      $("archSummaryText").textContent = data.error || "Ошибка чтения архива";
+      renderArchTimelineAndList();
+      setArchHud("Ошибка", "is-err", data.error || "Не удалось получить список записей архива");
+      return;
+    }
+    state.archSegmentsCache.set(cacheKey, data);
+    state.archSegments = data.segments || [];
+    $("archSummaryText").textContent = data.count
+      ? `${data.count} фрагм. · всего ${fmtDurationRu(data.total_duration_sec)}`
+      : `За ${state.archDate} записей в архиве нет`;
+    renderArchTimelineAndList();
+    setArchHud(
+      state.archSegments.length ? "Готов" : "Нет записей",
+      state.archSegments.length ? "" : "is-err",
+      state.archSegments.length ? "Выберите запись справа или кликните по шкале времени" : `За ${state.archDate} записей на HDD не найдено`
+    );
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      state.archSegments = [];
+      renderArchTimelineAndList();
+      setArchHud("Ошибка", "is-err", "Сетевая ошибка при чтении архива");
+    }
+  }
+}
+
+function playArchiveSegment(seg, offsetSec = 0) {
+  if (!seg) return;
+  const clampedOffset = Math.max(0, Math.min(Math.max(0, (seg.duration_sec || 1) - 2), Math.floor(offsetSec || 0)));
+  // Synchronous instant cancel of previous stream/decoder so switching clips NEVER hangs
+  stopArchivePlayback(false);
+  const gen = state.archPlayGen;
+  state.archActiveSeg = seg;
+  state.archOffsetSec = clampedOffset;
+  state.archCurrentSec = seg.start_sec + clampedOffset;
+  state.archPlaying = true;
+  highlightActiveArchSegment();
+  updateArchPlayheadUI();
+  setArchHud(`Буферизация ${state.archScale}×...`, "", "");
+
+  // Light 90ms debounce protects NVR when user clicks rapidly through clips or timeline
+  state.archSwitchTimer = setTimeout(() => {
+    if (gen !== state.archPlayGen) return;
+    _startArchiveStream(gen, seg, clampedOffset);
+  }, 90);
+}
+
+async function _startArchiveStream(gen, seg, offsetSec) {
+  const cam = getSelectedArchCam();
+  if (!cam || gen !== state.archPlayGen) return;
+  const cvs = $("archCanvas");
+  const img = $("archPreviewImg");
+
+  // Demo mode preview playback (advances timeline cleanly without real NVR)
+  if (state.data?.demo_mode) {
+    if (cvs) cvs.classList.add("hidden");
+    if (img && cam.image_url) {
+      img.src = `${cam.image_url}?t=${Date.now()}`;
+      img.classList.remove("hidden");
+    }
+    setArchHud(`● DEMO ${state.archScale}×`, "is-playing", "");
+    state.archDemoTimer = setInterval(() => {
+      if (gen !== state.archPlayGen || !state.archPlaying) {
+        clearInterval(state.archDemoTimer);
+        state.archDemoTimer = null;
+        return;
+      }
+      state.archCurrentSec += state.archScale;
+      if (state.archCurrentSec >= seg.end_sec) {
+        state.archCurrentSec = seg.end_sec;
+        state.archPlaying = false;
+        clearInterval(state.archDemoTimer);
+        state.archDemoTimer = null;
+        setArchHud("Завершено", "", "Фрагмент завершён — выберите следующую запись");
+      }
+      updateArchPlayheadUI();
+    }, 1000);
+    return;
+  }
+
+  if (!HAS_WEBCODECS) {
+    state.archPlaying = false;
+    updateArchPlayheadUI();
+    setArchHud("Нет WebCodecs", "is-err", "Браузер не поддерживает WebCodecs — используйте «Скачать клип» или откройте в Chrome.");
+    return;
+  }
+
+  const nid = cam.nvr_id || state.activeNvr || "nvr-1";
+  const abortCtrl = new AbortController();
+  state.archAbortCtrl = abortCtrl;
+  const playUrl =
+    `/api/archive/play?nvr=${encodeURIComponent(nid)}&path=${encodeURIComponent(seg.playback_path)}` +
+    `&scale=${encodeURIComponent(state.archScale)}&offset_sec=${encodeURIComponent(offsetSec)}&t=${Date.now()}`;
+
+  let decoder = null;
+  let configured = false;
+  let configuring = false;
+  let gotKey = false;
+  let pendingChunks = [];
+  let lastCfgObj = null;
+  let totalDecoded = 0;
+  let greenCount = 0;
+  let retriedSw = false;
+  let errCount = 0;
+  let failed = false;
+
+  const failArchive = (msg) => {
+    if (failed || gen !== state.archPlayGen) return;
+    failed = true;
+    try { abortCtrl.abort(); } catch {}
+    try { if (decoder && decoder.state !== "closed") decoder.close(); } catch {}
+    decoder = null;
+    if (state.archDecoder) state.archDecoder = null;
+    if (cvs) cvs.classList.add("hidden");
+    state.archPlaying = false;
+    updateArchPlayheadUI();
+    setArchHud("Ошибка", "is-err", msg);
+  };
+
+  const decodeChunk = (isKey, tsMs, bytes) => {
+    if (failed || gen !== state.archPlayGen || !configured || !decoder || decoder.state !== "configured") return;
+    if (!gotKey) {
+      if (!isKey) return;
+      gotKey = true;
+    }
+    if (!isKey && decoder.decodeQueueSize > 12) {
+      gotKey = false;
+      return;
+    }
+    try {
+      decoder.decode(new EncodedVideoChunk({ type: isKey ? "key" : "delta", timestamp: tsMs * 1000, data: bytes }));
+      const playedSec = Math.floor((tsMs / 1000) * state.archScale);
+      const nextSec = Math.min(seg.end_sec, seg.start_sec + offsetSec + playedSec);
+      if (nextSec !== state.archCurrentSec) {
+        state.archCurrentSec = nextSec;
+        updateArchPlayheadUI();
+      }
+    } catch {
+      gotKey = false;
+    }
+  };
+
+  const configureArchDecoder = async (cfgObj, forceSw = false) => {
+    if (failed || configuring || gen !== state.archPlayGen || abortCtrl.signal.aborted) return;
+    configuring = true;
+    lastCfgObj = cfgObj;
+    try {
+      const rawCodec = (cfgObj.raw_codec || "h264").toLowerCase();
+      const h264List = [cfgObj.codec || "avc1.42e01e", "avc1.4d001f", "avc1.640028"];
+      const h265List = [cfgObj.codec || "hev1.1.6.L93.B0", "hvc1.1.6.L93.B0"];
+      const candidates = [];
+      if (rawCodec === "h265") {
+        const order = forceSw ? ["prefer-software", "no-preference"] : ["no-preference", "prefer-software"];
+        for (const hw of order) for (const c of h265List) candidates.push({ codec: c, hardwareAcceleration: hw, optimizeForLatency: true, hevc: { format: "annexb" } });
+      } else {
+        const order = ["prefer-software", "no-preference"];
+        for (const hw of order) for (const c of h264List) candidates.push({ codec: c, hardwareAcceleration: hw, optimizeForLatency: true, avc: { format: "annexb" } });
+      }
+      let chosen = null;
+      for (const cand of candidates) {
+        try {
+          const sup = await VideoDecoder.isConfigSupported(cand);
+          if (sup && sup.supported) { chosen = cand; break; }
+        } catch {}
+      }
+      if (!chosen || gen !== state.archPlayGen || abortCtrl.signal.aborted) {
+        failArchive(`Кодек ${rawCodec.toUpperCase()} не поддерживается браузером — нажмите «Скачать клип».`);
+        return;
+      }
+      if (decoder && decoder.state !== "closed") {
+        try { decoder.close(); } catch {}
+      }
+      const dec = new VideoDecoder({
+        output: (vframe) => {
+          try {
+            if (gen !== state.archPlayGen || abortCtrl.signal.aborted || !cvs || !cvs.isConnected) return;
+            totalDecoded += 1;
+            const shouldProbe = totalDecoded <= 12 || greenCount > 0 || (totalDecoded % 10 === 0);
+            if (shouldProbe && isGreenCorruptFrame(vframe)) {
+              greenCount += 1;
+              if (greenCount === 3 && !retriedSw && lastCfgObj) {
+                retriedSw = true;
+                configured = false;
+                gotKey = false;
+                const oldDec = decoder;
+                decoder = null;
+                setTimeout(() => {
+                  try { if (oldDec && oldDec.state !== "closed") oldDec.close(); } catch {}
+                  configureArchDecoder(lastCfgObj, true);
+                }, 0);
+              } else if (greenCount >= 6) {
+                setTimeout(() => failArchive("Кодек камеры (H.265+ Smart) не декодируется в Chrome — нажмите «Скачать клип» для просмотра."), 0);
+              }
+              return;
+            }
+            greenCount = 0;
+            drawVideoFrameToCanvas(cvs, vframe);
+            if (img) img.classList.add("hidden");
+            errCount = 0;
+            setArchHud(`● PLAY ${state.archScale}×`, "is-playing", "");
+          } finally {
+            vframe.close();
+          }
+        },
+        error: () => {
+          if (gen !== state.archPlayGen) return;
+          errCount += 1;
+          gotKey = false;
+          if (errCount >= 3) {
+            failArchive("Ошибка декодирования архивного потока — нажмите «Скачать клип» или выберите другую запись.");
+          } else {
+            configured = false;
+            try { if (decoder && decoder.state !== "closed") decoder.close(); } catch {}
+            decoder = null;
+            configureArchDecoder(cfgObj, true);
+          }
+        },
+      });
+      dec.configure(chosen);
+      decoder = dec;
+      state.archDecoder = dec;
+      configured = true;
+      gotKey = false;
+      if (pendingChunks.length) {
+        const queued = pendingChunks.splice(0);
+        for (const q of queued) decodeChunk(q.isKey, q.tsMs, q.bytes);
+      }
+    } catch {
+      failArchive("Не удалось инициализировать видеодекодер архива.");
+    } finally {
+      configuring = false;
+    }
+  };
+
+  try {
+    const resp = await fetch(playUrl, { signal: abortCtrl.signal, cache: "no-store" });
+    if (gen !== state.archPlayGen) return;
+    if (!resp.ok || !resp.body) {
+      failArchive(`NVR вернул HTTP ${resp.status} при запуске архива.`);
+      return;
+    }
+    const reader = resp.body.getReader();
+    let buf = new Uint8Array(0);
+
+    while (gen === state.archPlayGen && !abortCtrl.signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+
+      const merged = new Uint8Array(buf.length + value.byteLength);
+      merged.set(buf, 0);
+      merged.set(value, buf.length);
+      buf = merged;
+
+      let off = 0;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      while (buf.length - off >= 12) {
+        const msgType = buf[off];
+        const flags = dv.getUint16(off + 2, false);
+        const tsMs = dv.getUint32(off + 4, false);
+        const plen = dv.getUint32(off + 8, false);
+        if (buf.length - off < 12 + plen) break;
+        const payload = buf.subarray(off + 12, off + 12 + plen);
+        off += 12 + plen;
+
+        if (msgType === 1) {
+          try {
+            const cfgObj = JSON.parse(new TextDecoder().decode(payload));
+            const same = configured && !configuring && lastCfgObj && lastCfgObj.codec === cfgObj.codec && lastCfgObj.raw_codec === cfgObj.raw_codec;
+            if (!same) configureArchDecoder(cfgObj);
+          } catch {}
+        } else if (msgType === 2) {
+          const isKey = (flags & 1) !== 0;
+          const copyBytes = payload.slice();
+          if (configuring || !configured) {
+            if (isKey) pendingChunks = [{ isKey: true, tsMs, bytes: copyBytes }];
+            else if (pendingChunks.length > 0 && pendingChunks.length < 24) pendingChunks.push({ isKey: false, tsMs, bytes: copyBytes });
+            else pendingChunks = [];
+            continue;
+          }
+          decodeChunk(isKey, tsMs, copyBytes);
+        } else if (msgType === 3) {
+          const txt = new TextDecoder().decode(payload);
+          failArchive(`Ошибка воспроизведения: ${txt}`);
+          return;
+        } else if (msgType === 4) {
+          state.archPlaying = false;
+          updateArchPlayheadUI();
+          setArchHud("Завершено", "", "Фрагмент завершён — выберите следующую запись");
+          return;
+        }
+      }
+      if (off > 0) buf = buf.slice(off);
+    }
+
+    if (gen === state.archPlayGen && !failed && !abortCtrl.signal.aborted) {
+      state.archPlaying = false;
+      updateArchPlayheadUI();
+      if (totalDecoded > 0) setArchHud("Завершено", "", "");
+      else setArchHud("Остановлено", "", "Поток архива завершён — выберите запись");
+    }
+  } catch (err) {
+    if (err?.name !== "AbortError" && gen === state.archPlayGen && !failed) {
+      failArchive("Соединение с потоком архива прервано.");
+    }
+  }
+}
+
+function selectArchDate(dateStr) {
+  if (!dateStr) return;
+  state.archDate = dateStr;
+  if ($("archDateInput")) $("archDateInput").value = dateStr;
+  const y = Number(dateStr.slice(0, 4));
+  const m = Number(dateStr.slice(5, 7));
+  const monthChanged = y !== state.archYear || m !== state.archMonth;
+  if (y && m) {
+    state.archYear = y;
+    state.archMonth = m;
+  }
+  renderArchDatesStrip();
+  if (monthChanged) loadArchiveDates(false);
+  loadArchiveSegments(false);
+}
+
+function shiftArchDateByDays(deltaDays) {
+  const base = state.archDate ? new Date(`${state.archDate}T12:00:00`) : new Date();
+  base.setDate(base.getDate() + deltaDays);
+  const iso = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, "0")}-${String(base.getDate()).padStart(2, "0")}`;
+  selectArchDate(iso);
+}
+
+function seekArchiveBySeconds(deltaSec) {
+  const segs = state.archSegments || [];
+  if (!segs.length) return;
+  const seg = state.archActiveSeg || segs[segs.length - 1];
+  const targetDaySec = Math.max(0, Math.min(86399, (state.archActiveSeg ? state.archCurrentSec : seg.start_sec) + deltaSec));
+  jumpArchiveToDaySecond(targetDaySec);
+}
+
+function jumpArchiveToDaySecond(targetSec) {
+  const segs = state.archSegments || [];
+  if (!segs.length) {
+    showToast("За эту дату записей нет");
+    return;
+  }
+  let chosen = segs.find((s) => targetSec >= s.start_sec && targetSec <= s.end_sec);
+  let offset = 0;
+  if (chosen) {
+    offset = Math.max(0, targetSec - chosen.start_sec);
+  } else {
+    // Pick nearest following segment, or last segment before targetSec
+    chosen = segs.find((s) => s.start_sec >= targetSec) || segs[segs.length - 1];
+    offset = 0;
+  }
+  playArchiveSegment(chosen, offset);
+}
+
+function openArchiveSection() {
+  if (!state.archDate) {
+    state.archDate = localIsoToday();
+    state.archYear = Number(state.archDate.slice(0, 4));
+    state.archMonth = Number(state.archDate.slice(5, 7));
+  }
+  if ($("archDateInput")) $("archDateInput").value = state.archDate;
+  renderArchCamSelect();
+  loadArchiveDates(false);
+  loadArchiveSegments(false);
 }
 
 async function loadRun(dateStr, slotStr) {
@@ -1607,6 +2305,147 @@ function wireEvents() {
       loadRecordingStatus(true);
     });
   }
+
+  // Video Archive controls
+  if ($("btnOpenCamArchive")) {
+    $("btnOpenCamArchive").addEventListener("click", () => {
+      if (!state.activeCam) return;
+      const nid = state.activeCam.nvr_id || state.activeNvr || "nvr-1";
+      state.archCamKey = `${nid}:${state.activeCam.channel}`;
+      closeCamModal();
+      switchSection("archive");
+    });
+  }
+
+  if ($("archCamSelect")) {
+    $("archCamSelect").addEventListener("change", (e) => {
+      state.archCamKey = e.target.value;
+      loadArchiveDates(false);
+      loadArchiveSegments(false);
+    });
+  }
+  if ($("archDateInput")) {
+    $("archDateInput").addEventListener("change", (e) => selectArchDate(e.target.value));
+  }
+  if ($("btnArchPrevDay")) $("btnArchPrevDay").addEventListener("click", () => shiftArchDateByDays(-1));
+  if ($("btnArchNextDay")) $("btnArchNextDay").addEventListener("click", () => shiftArchDateByDays(1));
+  if ($("btnArchRefresh")) {
+    $("btnArchRefresh").addEventListener("click", () => {
+      state.archSegmentsCache.clear();
+      loadArchiveDates(true);
+      loadArchiveSegments(true);
+    });
+  }
+  if ($("btnArchPrevMonth")) {
+    $("btnArchPrevMonth").addEventListener("click", () => {
+      state.archMonth -= 1;
+      if (state.archMonth < 1) { state.archMonth = 12; state.archYear -= 1; }
+      loadArchiveDates(false);
+    });
+  }
+  if ($("btnArchNextMonth")) {
+    $("btnArchNextMonth").addEventListener("click", () => {
+      state.archMonth += 1;
+      if (state.archMonth > 12) { state.archMonth = 1; state.archYear += 1; }
+      loadArchiveDates(false);
+    });
+  }
+
+  const tlBar = $("archTimelineBar");
+  if (tlBar) {
+    tlBar.addEventListener("mousemove", (e) => {
+      const r = tlBar.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      if ($("archHoverTime")) $("archHoverTime").textContent = fmtSecHms(ratio * 86400);
+    });
+    tlBar.addEventListener("mouseleave", () => {
+      if ($("archHoverTime")) $("archHoverTime").textContent = "";
+    });
+    tlBar.addEventListener("click", (e) => {
+      const r = tlBar.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      jumpArchiveToDaySecond(Math.floor(ratio * 86400));
+    });
+  }
+
+  if ($("btnArchPlayPause")) {
+    $("btnArchPlayPause").addEventListener("click", () => {
+      if (state.archPlaying) {
+        stopArchivePlayback(true);
+        setArchHud("⏸ ПАУЗА", "", "");
+      } else {
+        const seg = state.archActiveSeg || state.archSegments[state.archSegments.length - 1];
+        if (!seg) {
+          showToast("Нет записей для воспроизведения за выбранную дату");
+          return;
+        }
+        const off = state.archActiveSeg ? Math.max(0, state.archCurrentSec - seg.start_sec) : 0;
+        playArchiveSegment(seg, off);
+      }
+    });
+  }
+  if ($("btnArchStop")) {
+    $("btnArchStop").addEventListener("click", () => {
+      stopArchivePlayback(true);
+      setArchHud("Остановлено", "", "Выберите запись справа или кликните по шкале времени");
+    });
+  }
+  if ($("btnArchBack30")) $("btnArchBack30").addEventListener("click", () => seekArchiveBySeconds(-30));
+  if ($("btnArchFwd30")) $("btnArchFwd30").addEventListener("click", () => seekArchiveBySeconds(30));
+
+  document.querySelectorAll("[data-arch-speed]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sp = Number(btn.dataset.archSpeed) || 1;
+      state.archScale = sp;
+      document.querySelectorAll("[data-arch-speed]").forEach((b) => b.classList.toggle("active", Number(b.dataset.archSpeed) === sp));
+      if (state.archPlaying && state.archActiveSeg) {
+        const off = Math.max(0, state.archCurrentSec - state.archActiveSeg.start_sec);
+        playArchiveSegment(state.archActiveSeg, off);
+      }
+    });
+  });
+
+  if ($("btnArchSnap")) {
+    $("btnArchSnap").addEventListener("click", () => {
+      const cvs = $("archCanvas");
+      if (!cvs || cvs.classList.contains("hidden") || !cvs.width) {
+        showToast("Сначала запустите воспроизведение видеозаписи");
+        return;
+      }
+      const cam = getSelectedArchCam();
+      const a = document.createElement("a");
+      a.href = cvs.toDataURL("image/jpeg", 0.92);
+      const tSafe = fmtSecHms(state.archCurrentSec).replace(/:/g, "-");
+      a.download = `CH${String(cam?.channel || 1).padStart(2, "0")}_${state.archDate}_${tSafe}.jpg`;
+      a.click();
+      showToast("Кадр сохранён");
+    });
+  }
+
+  if ($("btnArchDownload")) {
+    $("btnArchDownload").addEventListener("click", () => {
+      const seg = state.archActiveSeg || state.archSegments[state.archSegments.length - 1];
+      const cam = getSelectedArchCam();
+      if (!seg || !cam) {
+        showToast("Сначала выберите запись в списке");
+        return;
+      }
+      if (state.data?.demo_mode) {
+        showToast("Скачивание доступно при подключении реального NVR");
+        return;
+      }
+      const nid = cam.nvr_id || state.activeNvr || "nvr-1";
+      const fname = `CH${String(cam.channel).padStart(2, "0")}_${state.archDate}_${seg.start_hms.replace(/:/g, "-")}.mp4`;
+      const url = `/api/archive/download?nvr=${encodeURIComponent(nid)}&path=${encodeURIComponent(seg.playback_path)}&name=${encodeURIComponent(fname)}`;
+      window.open(url, "_blank");
+    });
+  }
+
+  window.addEventListener("beforeunload", () => {
+    if (state.archPlaying && navigator.sendBeacon) {
+      navigator.sendBeacon("/api/archive/stop", "{}");
+    }
+  });
 }
 
 document.addEventListener("DOMContentLoaded", () => {

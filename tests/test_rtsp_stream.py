@@ -9,12 +9,14 @@ import socket
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from hikagent.config import DEFAULT_CONFIG, save_config
 from hikagent.rtsp_stream import (
     MSG_CONFIG,
+    MSG_EOF,
     MSG_FRAME,
     RtpVideoDepacketizer,
     START_CODE,
@@ -22,6 +24,7 @@ from hikagent.rtsp_stream import (
     _Subscriber,
     h265_codec_string_from_sps,
     parse_sdp_video_track,
+    shift_playback_path_starttime,
 )
 from hikagent.server import create_server
 
@@ -279,3 +282,142 @@ def test_green_frame_prevention_invariants() -> None:
     # Camera 0's frame must remain intact in shared_q!
     preserved = shared_q.get_nowait()
     assert preserved[1] == 0 and preserved[4] == b"CAM0_KEYFRAME"
+
+
+def test_archive_playback_rtsp_and_instant_clip_switch(tmp_path: Path) -> None:
+    """Verify starttime shift, /api/archive/play RTSP playback stream, and instant abort when switching clips."""
+    # 1. Starttime shifting clamps properly before endtime
+    p0 = "/Streaming/tracks/101/?starttime=20261210T060000Z&endtime=20261210T061000Z&name=ch01"
+    assert "starttime=20261210T060500Z" in shift_playback_path_starttime(p0, 300)
+    assert "starttime=20261210T060958Z" in shift_playback_path_starttime(p0, 9999)
+
+    # 2. End-to-end RTSP Playback -> /api/archive/play (with rapid switch from clip 1 to clip 2)
+    sps = b"\x67\x42\xe0\x1e\x96\x54\x05\x01"
+    pps = b"\x68\xce\x3c\x80"
+    sprop = f"{base64.b64encode(sps).decode()},{base64.b64encode(pps).decode()}"
+    rtsp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    rtsp_sock.bind(("127.0.0.1", 0))
+    rtsp_sock.listen(6)
+    rtsp_port = rtsp_sock.getsockname()[1]
+    stop_ev = threading.Event()
+    teardowns: list[str] = []
+
+    def _handle_conn(conn: socket.socket) -> None:
+        try:
+            conn.settimeout(3.0)
+            buf = b""
+            play_uri = ""
+            while not stop_ev.is_set():
+                while b"\r\n\r\n" not in buf:
+                    ch = conn.recv(4096)
+                    if not ch:
+                        return
+                    buf += ch
+                idx = buf.index(b"\r\n\r\n")
+                req_txt = buf[:idx].decode("utf-8", errors="replace")
+                buf = buf[idx + 4 :]
+                lines = req_txt.splitlines()
+                method, uri, _ = lines[0].split(" ", 2)
+                hdrs = {ln.split(":", 1)[0].strip().lower(): ln.split(":", 1)[1].strip() for ln in lines[1:] if ":" in ln}
+                cseq = hdrs.get("cseq", "1")
+                if method == "DESCRIBE":
+                    play_uri = uri
+                    sdp = (
+                        "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+                        f"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={sprop}\r\na=control:trackID=1\r\n"
+                    ).encode()
+                    conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: {len(sdp)}\r\n\r\n".encode() + sdp)
+                elif method == "SETUP":
+                    conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: PBSESS\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n".encode())
+                elif method == "PLAY":
+                    conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: PBSESS\r\n\r\n".encode())
+                    if "clip1" in play_uri:
+                        # Slow infinite clip 1 — must be aborted immediately when clip 2 starts!
+                        for i in range(60):
+                            if stop_ev.is_set():
+                                return
+                            nal = b"\x65CLIP1_" + str(i).encode()
+                            pkt = _rtp_pkt(96, i + 1, i * 3600, True, nal)
+                            conn.sendall(struct.pack("!BBH", 0x24, 0, len(pkt)) + pkt)
+                            time.sleep(0.05)
+                    else:
+                        # Clip 2 emits 3 frames + RTCP BYE (EOS)
+                        for i in range(3):
+                            nal = (b"\x65CLIP2_KEY" if i == 0 else b"\x41CLIP2_D" + str(i).encode())
+                            pkt = _rtp_pkt(96, i + 1, i * 3600, True, nal)
+                            conn.sendall(struct.pack("!BBH", 0x24, 0, len(pkt)) + pkt)
+                            time.sleep(0.02)
+                        rtcp_bye = bytes([0x81, 203, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44])
+                        conn.sendall(struct.pack("!BBH", 0x24, 1, len(rtcp_bye)) + rtcp_bye)
+                        return
+                elif method == "TEARDOWN":
+                    teardowns.append(uri)
+                    return
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _accept_loop() -> None:
+        rtsp_sock.settimeout(0.4)
+        while not stop_ev.is_set():
+            try:
+                c, _ = rtsp_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle_conn, args=(c,), daemon=True).start()
+
+    threading.Thread(target=_accept_loop, daemon=True).start()
+
+    cfg_path = tmp_path / "cfg_arch.json"
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg["nvrs"] = [{"id": "nvr-1", "name": "NVR", "host": "127.0.0.1", "port": 80, "rtsp_port": rtsp_port, "username": "admin", "password": "pw"}]
+    cfg["storage"]["snapshots_dir"] = str(tmp_path / "snaps")
+    save_config(cfg, cfg_path)
+
+    srv = create_server(host="127.0.0.1", port=0, cfg_path=cfg_path)
+    http_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # Start slow clip 1 in background
+        clip1_path = urllib.parse.quote("/Streaming/tracks/101/?starttime=20261210T060000Z&endtime=20261210T070000Z&name=clip1", safe="")
+        clip2_path = urllib.parse.quote("/Streaming/tracks/101/?starttime=20261210T070000Z&endtime=20261210T080000Z&name=clip2", safe="")
+        r1 = opener.open(f"http://127.0.0.1:{http_port}/api/archive/play?nvr=nvr-1&path={clip1_path}&scale=1", timeout=5)
+        # Read first header of clip 1
+        assert len(r1.read(12)) == 12
+
+        # Switch immediately to clip 2 WITHOUT closing clip 1 first — server must auto-abort clip 1 without hanging!
+        t_switch = time.monotonic()
+        got_cfg = False
+        got_key = False
+        got_eof = False
+        with opener.open(f"http://127.0.0.1:{http_port}/api/archive/play?nvr=nvr-1&path={clip2_path}&scale=2", timeout=5) as r2:
+            for _ in range(25):
+                hdr = r2.read(12)
+                if len(hdr) < 12:
+                    break
+                mtype, _, flags, _, plen = struct.unpack("!BBHII", hdr)
+                payload = r2.read(plen) if plen else b""
+                if mtype == MSG_CONFIG:
+                    got_cfg = True
+                elif mtype == MSG_FRAME and (flags & 1) and b"CLIP2_KEY" in payload:
+                    got_key = True
+                elif mtype == MSG_EOF:
+                    got_eof = True
+                    break
+        elapsed = time.monotonic() - t_switch
+        assert got_cfg and got_key and got_eof
+        assert elapsed < 3.0  # instant zero-freeze switch!
+        r1.close()
+    finally:
+        stop_ev.set()
+        srv.shutdown()
+        srv.server_close()
+        rtsp_sock.close()

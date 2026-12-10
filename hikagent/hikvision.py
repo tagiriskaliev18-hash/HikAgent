@@ -975,19 +975,74 @@ class HikvisionClient:
             pass
         return {}
 
+    @staticmethod
+    def _extract_playback_path(uri: str, track_id: int, raw_start: str, raw_end: str) -> str:
+        """Extract safe relative RTSP playback path (/Streaming/tracks/...) without leaking credentials or host."""
+        s = (uri or "").strip()
+        if s:
+            parsed = urllib.parse.urlparse(s)
+            if parsed.path and parsed.path.startswith("/Streaming/tracks/"):
+                return f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+        # Fallback synthesis if firmware omitted <playbackURI>
+        def _compact_ts(raw: str) -> str:
+            digits = re.sub(r"[^0-9]", "", raw or "")
+            if len(digits) >= 14:
+                return f"{digits[:8]}T{digits[8:14]}Z"
+            return ""
+        st_c = _compact_ts(raw_start)
+        en_c = _compact_ts(raw_end)
+        q = []
+        if st_c:
+            q.append(f"starttime={st_c}")
+        if en_c:
+            q.append(f"endtime={en_c}")
+        return f"/Streaming/tracks/{track_id}/" + (("?" + "&".join(q)) if q else "")
+
+    @staticmethod
+    def _classify_record_type(meta_desc: str) -> tuple[str, str]:
+        low = (meta_desc or "").lower()
+        if "alarm" in low:
+            return "alarm", "Тревога"
+        if "motion" in low or "vca" in low or "event" in low or "smart" in low:
+            return "motion", "Движение"
+        if "manual" in low:
+            return "manual", "Ручная"
+        return "timing", "Непрерывная"
+
     def parse_archive_search_xml(self, xml_text: str) -> dict[str, Any]:
         """Parse /ISAPI/ContentMgmt/search response into list of recorded video segments."""
         root = ET.fromstring(xml_text)
         status_str = _find_text(root, "responseStatusStrg", default="OK").upper()
         num_s = _find_text(root, "numOfMatches", default="0")
-        segments: list[dict[str, str]] = []
+        segments: list[dict[str, Any]] = []
         for item in _iter_tag(root, "searchMatchItem"):
             st_s = _find_text(item, "startTime")
             en_s = _find_text(item, "endTime")
             tid_s = _find_text(item, "trackID")
             ctype = _find_text(item, "contentType", default="video").lower()
+            playback_uri = _find_text(item, "playbackURI")
+            meta_desc = _find_text(item, "metadataDescriptor")
+            rec_type, rec_label = self._classify_record_type(meta_desc)
+            size_bytes = 0
+            if playback_uri:
+                m_sz = re.search(r"[?&]size=(\d+)", playback_uri)
+                if m_sz:
+                    size_bytes = int(m_sz.group(1))
             if st_s or en_s:
-                segments.append({"track_id": tid_s, "start": st_s, "end": en_s, "type": ctype})
+                tid_i = int(tid_s) if tid_s.isdigit() else 101
+                segments.append(
+                    {
+                        "track_id": tid_s,
+                        "start": st_s,
+                        "end": en_s,
+                        "type": ctype,
+                        "record_type": rec_type,
+                        "record_label": rec_label,
+                        "size_bytes": size_bytes,
+                        "playback_uri": playback_uri,
+                        "playback_path": self._extract_playback_path(playback_uri, tid_i, st_s, en_s),
+                    }
+                )
         return {
             "status": status_str,
             "num_matches": int(num_s) if num_s.isdigit() else len(segments),
@@ -1232,6 +1287,242 @@ class HikvisionClient:
             },
             "error": None if unk_cnt < len(results) else (results[0].get("error") if results else "ISAPI error"),
         }
+
+    def get_archive_dates_for_month(
+        self,
+        channel: int,
+        year: int,
+        month: int,
+        timeout: int = 6,
+    ) -> dict[str, Any]:
+        """Return list of YYYY-MM-DD dates in given month that contain real recorded footage on NVR HDD."""
+        if not self.host:
+            return {"ok": False, "year": year, "month": month, "dates": [], "error": "NVR host не задан"}
+        track_id = int(channel) * 100 + 1
+        xml_req = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            "<trackDailyParam>"
+            f"<year>{int(year)}</year>"
+            f"<monthOfYear>{int(month)}</monthOfYear>"
+            "</trackDailyParam>"
+        ).encode("utf-8")
+        try:
+            st, body = self._post(
+                f"/ISAPI/ContentMgmt/record/tracks/{track_id}/dailyDistribution",
+                xml_req,
+                timeout=timeout,
+            )
+            if st == 200 and body:
+                root = ET.fromstring(body.decode("utf-8", errors="replace"))
+                days_out: list[dict[str, Any]] = []
+                for day_el in _iter_tag(root, "day"):
+                    dom_s = _find_text(day_el, "dayOfMonth")
+                    rec_s = _find_text(day_el, "record", default="false").lower()
+                    if dom_s.isdigit() and rec_s in ("true", "1"):
+                        dom = int(dom_s)
+                        if 1 <= dom <= 31:
+                            rtype = _find_text(day_el, "recordType", default="timing")
+                            days_out.append(
+                                {
+                                    "date": f"{int(year):04d}-{int(month):02d}-{dom:02d}",
+                                    "day": dom,
+                                    "record_type": rtype,
+                                }
+                            )
+                days_out.sort(key=lambda x: x["date"], reverse=True)
+                return {"ok": True, "year": year, "month": month, "dates": days_out, "source": "dailyDistribution", "error": None}
+        except Exception:
+            pass
+
+        # Fallback: query ContentMgmt/search for the month and collect unique dates
+        try:
+            start_dt = dt.datetime(int(year), int(month), 1, 0, 0, 0)
+            if int(month) == 12:
+                end_dt = dt.datetime(int(year) + 1, 1, 1, 0, 0, 0) - dt.timedelta(seconds=1)
+            else:
+                end_dt = dt.datetime(int(year), int(month) + 1, 1, 0, 0, 0) - dt.timedelta(seconds=1)
+            nvr_utc, nvr_local = self.get_nvr_time(timeout=min(timeout, 4))
+            offset = nvr_local - nvr_utc.replace(tzinfo=None)
+            st2, parsed, err = self._isapi_search_track(
+                track_id, start_dt - dt.timedelta(hours=12), end_dt + dt.timedelta(hours=12), max_results=100, timeout=timeout
+            )
+            if err is not None:
+                return {"ok": False, "year": year, "month": month, "dates": [], "error": err}
+            seen: set[str] = set()
+            prefix = f"{int(year):04d}-{int(month):02d}-"
+            for seg in (parsed or {}).get("segments") or []:
+                p = self._parse_iso_dt(seg.get("start") or seg.get("end") or "")
+                if p is None:
+                    continue
+                naive = p.replace(tzinfo=None)
+                # Shift by NVR offset if timestamp is UTC
+                if offset.total_seconds() > 0 and naive <= nvr_utc.replace(tzinfo=None) + dt.timedelta(minutes=15):
+                    naive = naive + offset
+                dstr = naive.strftime("%Y-%m-%d")
+                if dstr.startswith(prefix):
+                    seen.add(dstr)
+            days_out = [{"date": d, "day": int(d[-2:]), "record_type": "timing"} for d in sorted(seen, reverse=True)]
+            return {"ok": True, "year": year, "month": month, "dates": days_out, "source": "search", "error": None}
+        except Exception as exc:
+            return {"ok": False, "year": year, "month": month, "dates": [], "error": redact_secrets(str(exc), self.password)}
+
+    def list_archive_segments(
+        self,
+        channel: int,
+        date_str: str,
+        timeout: int = 8,
+        max_segments: int = 200,
+    ) -> dict[str, Any]:
+        """List all recorded video segments on NVR HDD for one channel and date YYYY-MM-DD."""
+        if not self.host:
+            return {"ok": False, "channel": int(channel), "date": date_str, "segments": [], "error": "NVR host не задан"}
+        try:
+            day_date = dt.date.fromisoformat(date_str)
+        except ValueError:
+            return {"ok": False, "channel": int(channel), "date": date_str, "segments": [], "error": "Неверный формат даты"}
+
+        track_id = int(channel) * 100 + 1
+        nvr_utc, nvr_local = self.get_nvr_time(timeout=min(timeout, 4))
+        nvr_utc_naive = nvr_utc.replace(tzinfo=None)
+        offset = nvr_local - nvr_utc_naive
+
+        day_start_local = dt.datetime(day_date.year, day_date.month, day_date.day, 0, 0, 0)
+        day_end_local = dt.datetime(day_date.year, day_date.month, day_date.day, 23, 59, 59)
+        # Wide search bounds to cover both UTC-Z and local-clock-Z NVR firmwares
+        search_start = day_start_local - dt.timedelta(hours=14)
+        search_end = day_end_local + dt.timedelta(hours=14)
+
+        raw_segs: list[dict[str, Any]] = []
+        position = 0
+        for _ in range(6):
+            page_sz = min(40, max_segments - len(raw_segs))
+            if page_sz <= 0:
+                break
+            _, parsed, err = self._isapi_search_track(
+                track_id, search_start, search_end, max_results=page_sz, position=position, timeout=timeout
+            )
+            if err is not None:
+                if raw_segs:
+                    break
+                return {"ok": False, "channel": int(channel), "date": date_str, "segments": [], "error": err}
+            batch = list((parsed or {}).get("segments") or [])
+            if not batch:
+                break
+            raw_segs.extend(batch)
+            position += len(batch)
+            if (parsed or {}).get("status") != "MORE":
+                break
+
+        # Detect whether this NVR stores true UTC with 'Z' or local clock with 'Z'
+        is_local_tagged_z = False
+        if abs(offset.total_seconds()) > 600:
+            for s in raw_segs:
+                pe = self._parse_iso_dt(s.get("end") or s.get("start") or "")
+                if pe is not None:
+                    en_naive = pe.replace(tzinfo=None)
+                    if offset.total_seconds() > 0 and en_naive > nvr_utc_naive + dt.timedelta(minutes=15):
+                        is_local_tagged_z = True
+                        break
+                    if offset.total_seconds() < 0 and en_naive < nvr_utc_naive - dt.timedelta(minutes=15):
+                        is_local_tagged_z = True
+                        break
+
+        shift = dt.timedelta(0) if is_local_tagged_z else offset
+        out_segs: list[dict[str, Any]] = []
+        total_dur = 0
+
+        for idx, seg in enumerate(raw_segs):
+            ps = self._parse_iso_dt(seg.get("start") or "")
+            pe = self._parse_iso_dt(seg.get("end") or "")
+            if ps is None or pe is None:
+                continue
+            st_raw_naive = ps.replace(tzinfo=None)
+            en_raw_naive = pe.replace(tzinfo=None)
+            st_loc = st_raw_naive + shift
+            en_loc = en_raw_naive + shift
+            if en_loc < day_start_local or st_loc > day_end_local:
+                continue
+
+            # Clamp display bounds to the selected calendar day for clean 00:00..24:00 timeline
+            vis_start = max(st_loc, day_start_local)
+            vis_end = min(en_loc, day_end_local + dt.timedelta(seconds=1))
+            start_sec = int((vis_start - day_start_local).total_seconds())
+            end_sec = max(start_sec + 1, int((vis_end - day_start_local).total_seconds()))
+            dur_sec = max(1, int((en_loc - st_loc).total_seconds()))
+            total_dur += max(1, end_sec - start_sec)
+
+            size_b = int(seg.get("size_bytes") or 0)
+            out_segs.append(
+                {
+                    "id": f"{channel}_{idx}_{start_sec}",
+                    "channel": int(channel),
+                    "track_id": track_id,
+                    "start_local": st_loc.strftime("%Y-%m-%d %H:%M:%S"),
+                    "end_local": en_loc.strftime("%Y-%m-%d %H:%M:%S"),
+                    "start_hms": vis_start.strftime("%H:%M:%S"),
+                    "end_hms": (vis_end - dt.timedelta(seconds=1) if vis_end > day_end_local else vis_end).strftime("%H:%M:%S"),
+                    "raw_start": seg.get("start", ""),
+                    "raw_end": seg.get("end", ""),
+                    "raw_shift_sec": int(shift.total_seconds()),
+                    "start_sec": start_sec,
+                    "end_sec": min(86400, end_sec),
+                    "duration_sec": dur_sec,
+                    "timeline_left_pct": round(start_sec / 864.0, 3),
+                    "timeline_width_pct": round(max(0.25, (min(86400, end_sec) - start_sec) / 864.0), 3),
+                    "record_type": seg.get("record_type", "timing"),
+                    "record_label": seg.get("record_label", "Непрерывная"),
+                    "size_bytes": size_b,
+                    "size_mb": round(size_b / (1024 * 1024), 1) if size_b > 0 else None,
+                    "playback_path": seg.get("playback_path", ""),
+                }
+            )
+
+        out_segs.sort(key=lambda x: x["start_sec"])
+        return {
+            "ok": True,
+            "channel": int(channel),
+            "date": date_str,
+            "nvr_time": nvr_local.strftime("%Y-%m-%d %H:%M:%S"),
+            "raw_shift_sec": int(shift.total_seconds()),
+            "total_duration_sec": total_dur,
+            "count": len(out_segs),
+            "segments": out_segs,
+            "error": None,
+        }
+
+    def download_archive_clip(self, playback_path: str, timeout: int = 30) -> tuple[int, bytes, str]:
+        """Download recorded clip bytes from NVR via /ISAPI/ContentMgmt/download."""
+        if not self.host:
+            return 400, b"", "NVR host не задан"
+        clean_path = (playback_path or "").strip()
+        if not clean_path.startswith("/Streaming/tracks/"):
+            return 400, b"", "Некорректный путь записи архива"
+        full_uri = f"rtsp://{self.host}:{self.rtsp_port}{clean_path}"
+        xml_req = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            "<downloadRequest>"
+            f"<playbackURI>{_xml_escape(full_uri)}</playbackURI>"
+            "</downloadRequest>"
+        ).encode("utf-8")
+        for method in ("POST", "GET"):
+            try:
+                st, body = self._request(
+                    method,
+                    "/ISAPI/ContentMgmt/download",
+                    timeout=timeout,
+                    req_body=xml_req,
+                    content_type="application/xml; charset=UTF-8",
+                )
+                if st == 200 and len(body) > 256:
+                    return 200, body, ""
+                if method == "POST" and st in (400, 405, 501):
+                    continue
+                detail = _extract_hik_xml_error(body)
+                return st, b"", f"HTTP {st}" + (f" ({detail})" if detail else "")
+            except Exception as exc:
+                if method == "GET":
+                    return 502, b"", redact_secrets(str(exc), self.password)
+        return 502, b"", "Не удалось скачать клип с регистратора"
 
     def capture_snapshot(
         self,
