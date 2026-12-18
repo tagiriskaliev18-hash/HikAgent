@@ -100,6 +100,12 @@ def test_server_endpoints_multi_nvr_and_security(tmp_path: Path) -> None:
         as_data = r_as.json()
         assert as_data["ok"] is True and as_data["count"] == 6
         assert as_data["segments"][0]["playback_path"].startswith("/Streaming/tracks/101/")
+        assert len(as_data["merged_bars"]) <= 4  # contiguous timing slices merged into continuous bars!
+
+        r_gs = requests.get(f"{base}/api/archive/grid-summary?nvr=all&date=2026-12-10", timeout=5)
+        assert r_gs.status_code == 200
+        gs_data = r_gs.json()
+        assert gs_data["ok"] is True and len(gs_data["per_key"]) == 10 and len(gs_data["combined_bars"]) >= 1
 
         r_stop = requests.post(f"{base}/api/archive/stop", json={}, timeout=5)
         assert r_stop.status_code == 200 and r_stop.json()["ok"] is True

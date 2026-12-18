@@ -111,18 +111,43 @@ def h264_codec_string_from_sps(sps: bytes) -> str:
     return "avc1.42e01e"
 
 
+def _reverse_bits32(v: int) -> int:
+    out = 0
+    for _ in range(32):
+        out = (out << 1) | (v & 1)
+        v >>= 1
+    return out
+
+
 def h265_codec_string_from_sps(sps: bytes) -> str:
-    # Standard HEVC WebCodecs codec string (strip 0x00 0x00 0x03 before reading profile/tier/level)
+    # ISO/IEC 14496-15 / WebCodecs HEVC codec string from RBSP bytes (strips 0x00 0x00 0x03 first)
     rbsp = _strip_emulation_prevention(sps) if sps else b""
     if len(rbsp) >= 15:
         profile_space = (rbsp[3] >> 6) & 0x03
         tier_flag = "H" if ((rbsp[3] >> 5) & 0x01) else "L"
         profile_idc = rbsp[3] & 0x1F
+        compat_raw = struct.unpack("!I", rbsp[4:8])[0]
+        compat_rev = _reverse_bits32(compat_raw)
         level_idc = rbsp[14]
         space_str = ["", "A", "B", "C"][profile_space]
         if 1 <= profile_idc <= 10 and 30 <= level_idc <= 186:
-            return f"hev1.{space_str}{profile_idc}.6.{tier_flag}{level_idc}.B0"
-    return "hev1.1.6.L93.B0"
+            compat_hex = f"{compat_rev:X}" if compat_rev else "6"
+            c0 = rbsp[8] if rbsp[8] else 0xB0
+            return f"hev1.{space_str}{profile_idc}.{compat_hex}.{tier_flag}{level_idc}.{c0:02X}"
+    return "hev1.1.6.L120.B0"
+
+
+def _build_config_json(depack: "RtpVideoDepacketizer") -> bytes:
+    import json
+
+    obj: dict[str, Any] = {"codec": depack.codec_string, "raw_codec": depack.codec}
+    if depack.vps:
+        obj["vps_b64"] = base64.b64encode(depack.vps).decode("ascii")
+    if depack.sps:
+        obj["sps_b64"] = base64.b64encode(depack.sps).decode("ascii")
+    if depack.pps:
+        obj["pps_b64"] = base64.b64encode(depack.pps).decode("ascii")
+    return json.dumps(obj).encode("utf-8")
 
 
 def parse_sdp_video_track(sdp_text: str, base_url: str) -> dict[str, Any]:
@@ -630,10 +655,7 @@ class _RtspChannelWorker:
                 sub.got_config = False
             return False
 
-    def _broadcast_config(self, codec_str: str, raw_codec: str) -> None:
-        import json
-
-        payload = json.dumps({"codec": codec_str, "raw_codec": raw_codec}).encode("utf-8")
+    def _broadcast_config_bytes(self, payload: bytes, raw_codec: str) -> None:
         with self._lock:
             self._last_codec_json = payload
             self._last_raw_codec = raw_codec
@@ -742,8 +764,8 @@ class _RtspChannelWorker:
                 return f"RTSP PLAY HTTP {st}"
 
             depack = RtpVideoDepacketizer(codec=sdp["codec"], vps=sdp["vps"], sps=sdp["sps"], pps=sdp["pps"])
-            last_codec_str = depack.codec_string
-            self._broadcast_config(last_codec_str, depack.codec)
+            last_cfg_sig = (depack.codec_string, depack.vps, depack.sps, depack.pps)
+            self._broadcast_config_bytes(_build_config_json(depack), depack.codec)
 
             sock.settimeout(4.0)
             last_keepalive = time.monotonic()
@@ -780,9 +802,10 @@ class _RtspChannelWorker:
                 if ch != rtp_channel:
                     continue
                 for au, is_key, ts_ms in depack.feed_rtp(pkt, expected_pt=sdp["pt"]):
-                    if depack.codec_string != last_codec_str:
-                        last_codec_str = depack.codec_string
-                        self._broadcast_config(last_codec_str, depack.codec)
+                    cur_sig = (depack.codec_string, depack.vps, depack.sps, depack.pps)
+                    if cur_sig != last_cfg_sig:
+                        last_cfg_sig = cur_sig
+                        self._broadcast_config_bytes(_build_config_json(depack), depack.codec)
                     self._broadcast_frame(au, is_key, ts_ms, depack.codec)
             return None
         finally:
@@ -1093,8 +1116,8 @@ class RtspPlaybackSession:
                 return
 
             depack = RtpVideoDepacketizer(codec=sdp["codec"], vps=sdp["vps"], sps=sdp["sps"], pps=sdp["pps"])
-            last_codec_str = depack.codec_string
-            write_pkt(MSG_CONFIG, 0, 0, json.dumps({"codec": last_codec_str, "raw_codec": depack.codec}).encode("utf-8"))
+            last_cfg_sig = (depack.codec_string, depack.vps, depack.sps, depack.pps)
+            write_pkt(MSG_CONFIG, 0, 0, _build_config_json(depack))
 
             sock.settimeout(1.0)
             got_any_frame = False
@@ -1147,14 +1170,10 @@ class RtspPlaybackSession:
                 for au, is_key, ts_ms in depack.feed_rtp(pkt, expected_pt=sdp["pt"]):
                     if self.stop_event.is_set():
                         return
-                    if depack.codec_string != last_codec_str:
-                        last_codec_str = depack.codec_string
-                        write_pkt(
-                            MSG_CONFIG,
-                            0,
-                            0,
-                            json.dumps({"codec": last_codec_str, "raw_codec": depack.codec}).encode("utf-8"),
-                        )
+                    cur_sig = (depack.codec_string, depack.vps, depack.sps, depack.pps)
+                    if cur_sig != last_cfg_sig:
+                        last_cfg_sig = cur_sig
+                        write_pkt(MSG_CONFIG, 0, 0, _build_config_json(depack))
                     if not sent_keyframe:
                         if not is_key:
                             continue
@@ -1175,33 +1194,65 @@ class RtspPlaybackSession:
             self.abort()
 
 
+def build_continuous_playback_path(
+    channel: int,
+    date_str: str,
+    start_sec: int,
+    end_sec: int = 86399,
+    raw_shift_sec: int = 0,
+) -> str:
+    """Build a continuous Hikvision RTSP playback URI spanning start_sec..end_sec of date_str (in NVR clock space)."""
+    import datetime as dt
+
+    d = dt.date.fromisoformat(date_str)
+    day0 = dt.datetime(d.year, d.month, d.day, 0, 0, 0)
+    s_clamped = max(0, min(86397, int(start_sec)))
+    e_clamped = max(s_clamped + 2, min(86399, int(end_sec)))
+    st_nvr = day0 + dt.timedelta(seconds=s_clamped - int(raw_shift_sec))
+    en_nvr = day0 + dt.timedelta(seconds=e_clamped - int(raw_shift_sec))
+    track_id = int(channel) * 100 + 1
+    return (
+        f"/Streaming/tracks/{track_id}/"
+        f"?starttime={st_nvr.strftime('%Y%m%dT%H%M%SZ')}&endtime={en_nvr.strftime('%Y%m%dT%H%M%SZ')}"
+    )
+
+
 class ArchivePlaybackManager:
-    """Guarantees at most ONE active archive RTSP session so rapid clip switching never hangs or exhausts NVR slots."""
+    """Tracks active archive playback session batch (1 or N grid cameras) and aborts ALL prior sessions on switch."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active: RtspPlaybackSession | None = None
+        self._active_batch: list[RtspPlaybackSession] = []
+
+    def start_batch(self, count: int) -> list[RtspPlaybackSession]:
+        batch = [RtspPlaybackSession() for _ in range(max(1, int(count)))]
+        with self._lock:
+            old = self._active_batch
+            self._active_batch = batch
+        for s in old:
+            s.abort()
+        return batch
 
     def start_new(self) -> RtspPlaybackSession:
-        new_sess = RtspPlaybackSession()
-        with self._lock:
-            old = self._active
-            self._active = new_sess
-        if old is not None:
-            old.abort()
-        return new_sess
+        return self.start_batch(1)[0]
 
     def stop_active(self) -> None:
         with self._lock:
-            old = self._active
-            self._active = None
-        if old is not None:
-            old.abort()
+            old = self._active_batch
+            self._active_batch = []
+        for s in old:
+            s.abort()
 
     def release(self, sess: RtspPlaybackSession) -> None:
         with self._lock:
-            if self._active is sess:
-                self._active = None
+            if sess in self._active_batch:
+                self._active_batch.remove(sess)
+
+    def release_batch(self, batch: list[RtspPlaybackSession]) -> None:
+        with self._lock:
+            for s in batch:
+                if s in self._active_batch:
+                    self._active_batch.remove(s)
 
 
 GLOBAL_ARCHIVE_PLAYER = ArchivePlaybackManager()

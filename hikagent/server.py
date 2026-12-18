@@ -36,6 +36,7 @@ from .rtsp_stream import (
     MSG_EOF,
     MSG_ERROR,
     MSG_HEARTBEAT,
+    build_continuous_playback_path,
     pack_mux_packet,
     shift_playback_path_starttime,
 )
@@ -70,6 +71,9 @@ _REC_CACHE_TTL = 60.0
 _ARCH_DATES_CACHE_LOCK = threading.Lock()
 _ARCH_DATES_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _ARCH_DATES_TTL = 60.0
+_ARCH_GRID_CACHE_LOCK = threading.Lock()
+_ARCH_GRID_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ARCH_GRID_TTL = 45.0
 
 
 def _get_cached_client(cfg: dict[str, Any], nvr: dict[str, Any]) -> HikvisionClient:
@@ -502,6 +506,34 @@ def _build_demo_archive_segments(channel: int, date_str: str) -> dict[str, Any]:
         "total_duration_sec": tot_dur,
         "count": len(segs),
         "segments": segs,
+        "merged_bars": HikvisionClient.merge_continuous_bars(segs, gap_tolerance_sec=15),
+        "has_timing": True,
+        "has_motion": True,
+        "error": None,
+    }
+
+
+def _build_demo_archive_grid_summary(cfg: dict[str, Any], selected_nvr: str, date_str: str) -> dict[str, Any]:
+    snap_dir = resolve_snapshots_dir(cfg)
+    rep = ensure_demo_archive(snap_dir, nvr_id=selected_nvr if selected_nvr != "all" else None)
+    per_key: dict[str, dict[str, Any]] = {}
+    all_segs: list[dict[str, Any]] = []
+    for c in rep.get("cameras", []):
+        nid = c.get("nvr_id") or "demo-office"
+        ch = int(c["channel"])
+        item = _build_demo_archive_segments(ch, date_str)
+        item["nvr_id"] = nid
+        per_key[f"{nid}:{ch}"] = item
+        all_segs.extend(item["segments"])
+    combined = HikvisionClient.merge_continuous_bars([{**s, "record_type": "timing"} for s in all_segs], gap_tolerance_sec=20)
+    return {
+        "ok": True,
+        "demo_mode": True,
+        "date": date_str,
+        "per_key": per_key,
+        "shifts_by_nvr": {},
+        "combined_bars": combined,
+        "total_segments": len(all_segs),
         "error": None,
     }
 
@@ -860,6 +892,207 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
                 self._send_json(200, res)
                 return
 
+            if path == "/api/archive/grid-summary":
+                import datetime as dt
+                from concurrent.futures import ThreadPoolExecutor
+
+                cfg = load_config(cfg_path)
+                sel_nvr = (qs.get("nvr", ["all"])[0]).strip() or "all"
+                date_s = (qs.get("date", [dt.date.today().isoformat()])[0]).strip()
+                force = (qs.get("refresh", ["0"])[0]).strip() in ("1", "true", "yes")
+
+                if not is_nvr_configured(cfg):
+                    self._send_json(200, _build_demo_archive_grid_summary(cfg, sel_nvr, date_s))
+                    return
+
+                nvrs = get_nvrs(cfg)
+                if sel_nvr != "all":
+                    t_nvr = get_nvr_by_id(cfg, sel_nvr)
+                    targets = [t_nvr] if t_nvr else []
+                else:
+                    targets = [n for n in nvrs if str(n.get("host") or "").strip()]
+                if not targets:
+                    self._send_json(404, {"ok": False, "error": "Регистраторы не найдены", "per_key": {}, "combined_bars": []})
+                    return
+
+                now_m = time.monotonic()
+
+                def _load_one_nvr(nvr: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+                    ckey = f"{nvr['id']}:{date_s}"
+                    if not force:
+                        with _ARCH_GRID_CACHE_LOCK:
+                            hit = _ARCH_GRID_CACHE.get(ckey)
+                            if hit and (now_m - hit[0]) < _ARCH_GRID_TTL:
+                                return nvr, hit[1]
+                    hv = _get_cached_client(cfg, nvr)
+                    res = hv.list_archive_grid_summary(None, date_s, timeout=6)
+                    if res.get("ok"):
+                        with _ARCH_GRID_CACHE_LOCK:
+                            _ARCH_GRID_CACHE[ckey] = (now_m, res)
+                    return nvr, res
+
+                if len(targets) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                        fetched = list(pool.map(_load_one_nvr, targets))
+                else:
+                    fetched = [_load_one_nvr(t) for t in targets]
+
+                per_key: dict[str, dict[str, Any]] = {}
+                shifts_by_nvr: dict[str, int] = {}
+                all_segs: list[dict[str, Any]] = []
+                any_ok = False
+                for nvr, nres in fetched:
+                    nid = nvr["id"]
+                    if nres.get("ok"):
+                        any_ok = True
+                    shifts_by_nvr[nid] = int(nres.get("raw_shift_sec") or 0)
+                    for ch_k, ch_data in (nres.get("per_channel") or {}).items():
+                        enriched = {**ch_data, "nvr_id": nid, "nvr_name": nvr["name"], "host": nvr.get("host", "")}
+                        per_key[f"{nid}:{ch_k}"] = enriched
+                        all_segs.extend(ch_data.get("segments") or [])
+
+                combined = HikvisionClient.merge_continuous_bars(
+                    [{**s, "record_type": "timing"} for s in all_segs],
+                    gap_tolerance_sec=20,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": any_ok,
+                        "demo_mode": False,
+                        "date": date_s,
+                        "per_key": per_key,
+                        "shifts_by_nvr": shifts_by_nvr,
+                        "combined_bars": combined,
+                        "total_segments": len(all_segs),
+                        "error": None if any_ok else "Не удалось получить записи архива с NVR",
+                    },
+                )
+                return
+
+            if path == "/api/archive/play-mux":
+                import datetime as dt
+
+                cfg = load_config(cfg_path)
+                cams_param = (qs.get("cams", [""])[0]).strip()
+                date_s = (qs.get("date", [dt.date.today().isoformat()])[0]).strip()
+                try:
+                    start_sec = max(0, min(86397, int(qs.get("start_sec", ["0"])[0])))
+                except ValueError:
+                    start_sec = 0
+                try:
+                    end_sec = max(start_sec + 2, min(86399, int(qs.get("end_sec", ["86399"])[0])))
+                except ValueError:
+                    end_sec = 86399
+                try:
+                    scale = float(qs.get("scale", ["1"])[0])
+                except ValueError:
+                    scale = 1.0
+                # Optional per-NVR shift_sec map: "nvr1:18000,nvr2:0"
+                shifts_map: dict[str, int] = {}
+                for pair in (qs.get("shifts", [""])[0]).split(","):
+                    if ":" in pair:
+                        k, v = pair.rsplit(":", 1)
+                        try:
+                            shifts_map[k.strip()] = int(v.strip())
+                        except ValueError:
+                            pass
+
+                raw_items = [x.strip() for x in cams_param.split(",") if x.strip()][:9]
+                if not raw_items:
+                    self._send_json(400, {"ok": False, "error": "Missing cams parameter"})
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                if not is_nvr_configured(cfg):
+                    try:
+                        for idx in range(len(raw_items)):
+                            self.wfile.write(pack_mux_packet(MSG_ERROR, idx, 0, 0, b"DEMO"))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+
+                # Atomically abort ALL previous archive playback sessions across the grid!
+                sessions = GLOBAL_ARCHIVE_PLAYER.start_batch(len(raw_items))
+                out_q: queue.Queue[tuple[int, int, int, int, bytes]] = queue.Queue(maxsize=1024)
+                workers: list[threading.Thread] = []
+                done_count = [0]
+                done_lock = threading.Lock()
+                n_total = len(raw_items)
+
+                def _run_cam_worker(idx: int, item: str, sess: Any) -> None:
+                    try:
+                        if ":" in item:
+                            nid, ch_s = item.rsplit(":", 1)
+                        else:
+                            nid, ch_s = "", item
+                        if not ch_s.isdigit():
+                            out_q.put((MSG_ERROR, idx, 0, 0, b"Invalid channel"))
+                            return
+                        nvr = get_nvr_by_id(cfg, nid or None)
+                        if not nvr:
+                            out_q.put((MSG_ERROR, idx, 0, 0, b"NVR not found"))
+                            return
+                        ch_num = int(ch_s)
+                        shift_s = shifts_map.get(nvr["id"], 0)
+                        pb_path = build_continuous_playback_path(ch_num, date_s, start_sec, end_sec, raw_shift_sec=shift_s)
+
+                        def _enqueue(mtype: int, flags: int, ts_ms: int, payload: bytes) -> None:
+                            if sess.stop_event.is_set():
+                                raise BrokenPipeError("aborted")
+                            try:
+                                out_q.put_nowait((mtype, idx, flags, ts_ms, payload))
+                            except queue.Full:
+                                pass
+
+                        sess.stream_to(
+                            host=str(nvr.get("host") or "").strip(),
+                            port=int(nvr.get("rtsp_port") or 554),
+                            username=str(nvr.get("username") or "admin").strip(),
+                            password=str(nvr.get("password") or ""),
+                            playback_path=pb_path,
+                            scale=scale,
+                            write_pkt=_enqueue,
+                        )
+                    finally:
+                        with done_lock:
+                            done_count[0] += 1
+
+                try:
+                    self.wfile.write(pack_mux_packet(MSG_HEARTBEAT, 0, 0, 0, b""))
+                    self.wfile.flush()
+                    for idx, item in enumerate(raw_items):
+                        t = threading.Thread(target=_run_cam_worker, args=(idx, item, sessions[idx]), daemon=True)
+                        workers.append(t)
+                        t.start()
+
+                    while True:
+                        try:
+                            mtype, cidx, flags, ts_ms, payload = out_q.get(timeout=1.0)
+                            self.wfile.write(pack_mux_packet(mtype, cidx, flags, ts_ms, payload))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            with done_lock:
+                                finished = done_count[0] >= n_total
+                            if finished and out_q.empty():
+                                break
+                            self.wfile.write(pack_mux_packet(MSG_HEARTBEAT, 0, 0, 0, b""))
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    for s in sessions:
+                        s.abort()
+                    GLOBAL_ARCHIVE_PLAYER.release_batch(sessions)
+                return
+
             if path == "/api/archive/play":
                 cfg = load_config(cfg_path)
                 nvr_id = (qs.get("nvr", [""])[0]).strip() or None
@@ -983,7 +1216,7 @@ def make_handler(cfg_path: Path | None = None, web_dir: Path | None = None):
 
             if path == "/api/config":
                 cfg = load_config(cfg_path)
-                self._send_json(200, {"ok": True, "version": "3.4", "config": mask_config(cfg)})
+                self._send_json(200, {"ok": True, "version": "3.5", "config": mask_config(cfg)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})

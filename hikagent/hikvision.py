@@ -1478,6 +1478,7 @@ class HikvisionClient:
             )
 
         out_segs.sort(key=lambda x: x["start_sec"])
+        merged_bars = self.merge_continuous_bars(out_segs, gap_tolerance_sec=15)
         return {
             "ok": True,
             "channel": int(channel),
@@ -1487,7 +1488,78 @@ class HikvisionClient:
             "total_duration_sec": total_dur,
             "count": len(out_segs),
             "segments": out_segs,
+            "merged_bars": merged_bars,
+            "has_timing": any(s["record_type"] == "timing" for s in out_segs),
+            "has_motion": any(s["record_type"] == "motion" for s in out_segs),
             "error": None,
+        }
+
+    @staticmethod
+    def merge_continuous_bars(segments: list[dict[str, Any]], gap_tolerance_sec: int = 15) -> list[dict[str, Any]]:
+        """Merge contiguous/overlapping recording slices into clean continuous 24h bars."""
+        if not segments:
+            return []
+        ordered = sorted(segments, key=lambda x: (int(x.get("start_sec", 0)), int(x.get("end_sec", 0))))
+        merged: list[dict[str, Any]] = []
+        for s in ordered:
+            st = max(0, min(86399, int(s.get("start_sec", 0))))
+            en = max(st + 1, min(86400, int(s.get("end_sec", st + 1))))
+            rtype = str(s.get("record_type") or "timing")
+            if merged and st <= merged[-1]["end_sec"] + gap_tolerance_sec and merged[-1]["record_type"] == rtype:
+                merged[-1]["end_sec"] = max(merged[-1]["end_sec"], en)
+                merged[-1]["count"] += 1
+            else:
+                merged.append({"start_sec": st, "end_sec": en, "record_type": rtype, "count": 1})
+        for bar in merged:
+            dur = max(1, bar["end_sec"] - bar["start_sec"])
+            bar["timeline_left_pct"] = round(bar["start_sec"] / 864.0, 3)
+            bar["timeline_width_pct"] = round(max(0.22, dur / 864.0), 3)
+        return merged
+
+    def list_archive_grid_summary(
+        self,
+        channels: list[dict[str, Any]] | None,
+        date_str: str,
+        timeout: int = 6,
+    ) -> dict[str, Any]:
+        """Fetch continuous timeline bars across ALL channels of this NVR in parallel for multi-camera archive grid."""
+        if not self.host:
+            return {"ok": False, "date": date_str, "per_channel": {}, "combined_bars": [], "error": "NVR host не задан"}
+        ch_list = list(channels) if channels is not None else list(self.list_channels(timeout=timeout).get("channels") or [])
+        if not ch_list:
+            return {"ok": False, "date": date_str, "per_channel": {}, "combined_bars": [], "error": "Каналы не найдены"}
+
+        def _one(ch_meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            ch_num = int(ch_meta["channel"])
+            r = self.list_archive_segments(ch_num, date_str, timeout=timeout, max_segments=120)
+            return ch_num, r
+
+        per_ch: dict[int, dict[str, Any]] = {}
+        all_segs_union: list[dict[str, Any]] = []
+        raw_shift_sec = 0
+        any_ok = False
+        with ThreadPoolExecutor(max_workers=min(4, len(ch_list))) as pool:
+            for ch_num, res in pool.map(_one, ch_list):
+                if res.get("ok"):
+                    any_ok = True
+                    if res.get("raw_shift_sec"):
+                        raw_shift_sec = int(res["raw_shift_sec"])
+                per_ch[ch_num] = res
+                all_segs_union.extend(res.get("segments") or [])
+
+        # Combined continuous timeline bar across all cameras on this NVR
+        combined_bars = self.merge_continuous_bars(
+            [{**s, "record_type": "timing"} for s in all_segs_union],
+            gap_tolerance_sec=20,
+        )
+        return {
+            "ok": any_ok,
+            "date": date_str,
+            "raw_shift_sec": raw_shift_sec,
+            "per_channel": {str(k): v for k, v in sorted(per_ch.items())},
+            "combined_bars": combined_bars,
+            "total_segments": len(all_segs_union),
+            "error": None if any_ok else "Не удалось получить архив с NVR",
         }
 
     def download_archive_clip(self, playback_path: str, timeout: int = 30) -> tuple[int, bytes, str]:

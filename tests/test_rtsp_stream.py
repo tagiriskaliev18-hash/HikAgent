@@ -22,6 +22,7 @@ from hikagent.rtsp_stream import (
     START_CODE,
     _RtspChannelWorker,
     _Subscriber,
+    build_continuous_playback_path,
     h265_codec_string_from_sps,
     parse_sdp_video_track,
     shift_playback_path_starttime,
@@ -286,10 +287,12 @@ def test_green_frame_prevention_invariants() -> None:
 
 def test_archive_playback_rtsp_and_instant_clip_switch(tmp_path: Path) -> None:
     """Verify starttime shift, /api/archive/play RTSP playback stream, and instant abort when switching clips."""
-    # 1. Starttime shifting clamps properly before endtime
+    # 1. Starttime shifting clamps properly before endtime + continuous playback path shifts UTC+5 cleanly
     p0 = "/Streaming/tracks/101/?starttime=20261210T060000Z&endtime=20261210T061000Z&name=ch01"
     assert "starttime=20261210T060500Z" in shift_playback_path_starttime(p0, 300)
     assert "starttime=20261210T060958Z" in shift_playback_path_starttime(p0, 9999)
+    cp = build_continuous_playback_path(2, "2026-12-10", start_sec=10 * 3600, end_sec=86399, raw_shift_sec=5 * 3600)
+    assert cp.startswith("/Streaming/tracks/201/?starttime=20261210T050000Z&endtime=20261210T185959Z")
 
     # 2. End-to-end RTSP Playback -> /api/archive/play (with rapid switch from clip 1 to clip 2)
     sps = b"\x67\x42\xe0\x1e\x96\x54\x05\x01"
@@ -406,6 +409,8 @@ def test_archive_playback_rtsp_and_instant_clip_switch(tmp_path: Path) -> None:
                 mtype, _, flags, _, plen = struct.unpack("!BBHII", hdr)
                 payload = r2.read(plen) if plen else b""
                 if mtype == MSG_CONFIG:
+                    meta = json.loads(payload.decode())
+                    assert "sps_b64" in meta and "pps_b64" in meta
                     got_cfg = True
                 elif mtype == MSG_FRAME and (flags & 1) and b"CLIP2_KEY" in payload:
                     got_key = True
@@ -416,6 +421,21 @@ def test_archive_playback_rtsp_and_instant_clip_switch(tmp_path: Path) -> None:
         assert got_cfg and got_key and got_eof
         assert elapsed < 3.0  # instant zero-freeze switch!
         r1.close()
+
+        # 3. Test multi-camera /api/archive/play-mux (2 cameras simultaneously in 1 HTTP connection!)
+        seen_cams: set[int] = set()
+        with opener.open(f"http://127.0.0.1:{http_port}/api/archive/play-mux?cams=nvr-1:1,nvr-1:2&date=2026-12-10&start_sec=3600&scale=1", timeout=5) as rm:
+            for _ in range(40):
+                hdr = rm.read(12)
+                if len(hdr) < 12:
+                    break
+                mtype, cidx, flags, _, plen = struct.unpack("!BBHII", hdr)
+                payload = rm.read(plen) if plen else b""
+                if mtype == MSG_FRAME and (flags & 1):
+                    seen_cams.add(cidx)
+                if len(seen_cams) == 2:
+                    break
+        assert seen_cams == {0, 1}
     finally:
         stop_ev.set()
         srv.shutdown()

@@ -550,6 +550,20 @@ def test_archive_dates_segments_pagination_and_download() -> None:
 
         st, raw, err = hv.download_archive_clip(s_res["segments"][0]["playback_path"], timeout=5)
         assert st == 200 and err == "" and len(raw) > 500
+
+        # Verify contiguous bars merge seamlessly into one continuous strip (gap <= 15s)
+        merged = HikvisionClient.merge_continuous_bars(
+            [
+                {"start_sec": 0, "end_sec": 3600, "record_type": "timing"},
+                {"start_sec": 3602, "end_sec": 7200, "record_type": "timing"},
+                {"start_sec": 7200, "end_sec": 10800, "record_type": "timing"},
+                {"start_sec": 15000, "end_sec": 15030, "record_type": "motion"},
+            ],
+            gap_tolerance_sec=15,
+        )
+        assert len(merged) == 2
+        assert merged[0]["start_sec"] == 0 and merged[0]["end_sec"] == 10800 and merged[0]["count"] == 3
+        assert merged[1]["record_type"] == "motion"
     finally:
         srv.shutdown()
         srv.server_close()
